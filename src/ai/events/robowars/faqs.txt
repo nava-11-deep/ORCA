@@ -1,0 +1,53 @@
+Q: What is Robowars 2027?
+A: Robowars 2027 is an international-level combat robotics tournament hosted by IIT Madras as part of Shaastra. Teams design, build and battle robots in an arena within their weight category, while following all safety regulations.
+
+Q: When is the event?
+A: The event takes place on 2nd and 3rd January 2027. The qualifiers are on 2nd January 2027 at 1:00 PM, and the semifinals and Grand Finale are on 3rd January 2027.
+
+Q: Where is the event?
+A: The event is held at the OAT (Open Air Theatre), IIT Madras, Chennai.
+
+Q: What is the registration fee?
+A: The registration fee is free.
+
+Q: How do I register?
+A: Registration is done online through Unstop. Please use the Robowars 2027 page on Unstop to register your team.
+
+Q: What is the last date to register?
+A: The registration deadline is 1st December 2026.
+
+Q: Who can participate?
+A: Engineering students, robotics enthusiasts and hardware builders can participate. You should be interested in combat robotics, embedded systems and mechanical design.
+
+Q: What is the team size?
+A: A team can have up to 5 members.
+
+Q: What are the weight categories?
+A: There are two weight categories, the 8 kg class and the 15 kg class. Each category has a weight tolerance of 1%.
+
+Q: What are the maximum bot dimensions?
+A: Your bot must not exceed 75 cm x 75 cm x 100 cm (length x width x height).
+
+Q: What is the format of the competition?
+A: The competition has three rounds.
+Round 1 is the video submission round, till 10th December 2026.
+Round 2 is the qualifiers on 2nd January 2027, where shortlisted teams fight in their weight categories and earn points based on performance.
+Round 3 is the semifinals and Grand Finale on 3rd January 2027. The semifinals are based on the points earned, and the winners move on to the Grand Finale, where the champion of each weight category is crowned.
+
+Q: What is the video submission round?
+A: In Round 1, each team submits a 1 to 2 minute video showing its robot's design, working mechanism and mobility, including a weapon test or a drive demonstration. Videos are judged on innovation, functionality, safety compliance and control precision, and the best teams are shortlisted for the qualifiers.
+
+Q: What is the deadline for the video submission?
+A: The video submission deadline is 10th December 2026.
+
+Q: How are teams selected for the qualifiers?
+A: Teams are shortlisted based on their Round 1 video. Only shortlisted teams take part in the qualifiers.
+
+Q: What is the prize pool?
+A: The total prize pool is Rs. 3,00,000.
+
+Q: Where can I get updates or ask queries?
+A: You can join the official Queries and Updates WhatsApp group, https://chat.whatsapp.com/FEfiTXuNW8fI2IOmnL7wO9?mode=gi_t
+
+Q: What are the rules?
+A: Rules: the full rulebook is available as a PDF. Send it when asked for rules.

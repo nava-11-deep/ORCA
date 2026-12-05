@@ -1,0 +1,66 @@
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+!.env.test.example
+!**/.env.example
+!**/.env.test.example
+
+# Local team roster (contains real temporary passwords)
+scripts/team-roster.local.json
+
+# Runtime uploads
+uploads/
+
+# Dependencies
+node_modules/
+
+# Credentials and private data
+apikeys.txt
+credentials.json
+worker-config.json
+**/worker-config.json
+
+# WhatsApp sessions and state
+auth_info*/
+**/auth_info*/
+local-bot/auth/
+local-bot/.env
+local-whatsapp-bot/auth_info_backup*/
+reply_state.json
+bot_incoming/
+**/pending-results.json
+
+# Local worker configuration
+local-whatsapp-bot/.env
+
+# Temporary files, logs and backups
+*.bak
+*.log
+*.log.*
+npm-debug.log*
+
+# Local scratch data
+scratch/import_staging/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Local experiments and unrelated projects
+scratch/
+whatsapp-logger-share-v2/
+local-whatsapp-bot/local-whatsapp-bot/
+
+# Local contact data - keep private until reviewed
+sample_contacts.csv
+nava_candidates.csv
+
+# Old frontend version
+ORCA___final_2.html
+
+scripts/seed_demo_accounts.js
+
+# Demo SQL scripts pending safety review
+02_optional_seed_demo_contacts.sql
+03_remove_demo_seed.sql

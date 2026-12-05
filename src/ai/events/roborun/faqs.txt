@@ -1,0 +1,53 @@
+Q: What is RoboRun 2027?
+A: RoboRun 2027 is an autonomous line-follower robotics competition hosted by IIT Madras as part of Shaastra. Teams design, build and program a fully autonomous robot that must complete a maze in the shortest possible time.
+
+Q: When is the event?
+A: The main event is on 6th January 2027.
+
+Q: Where is the event?
+A: The event is held at the Student Activity Center (SAC), IIT Madras, Chennai.
+
+Q: What is the registration fee?
+A: Registration is free.
+
+Q: How do I register?
+A: Registration is done online through Unstop. Please use the RoboRun 2027 page on Unstop to register your team.
+
+Q: What is the last date to register?
+A: The registration deadline is 1st December 2026.
+
+Q: Who can participate?
+A: Engineering students, robotics enthusiasts and hardware builders can participate. You should be interested in embedded systems, sensors and autonomous navigation.
+
+Q: What is the team size?
+A: A team can have 1 to 5 members.
+
+Q: What is the format of the competition?
+A: The competition has three stages.
+First, there is a video submission round.
+Second, Round 1 is the qualifying round, where every team gets a run through the maze and the top teams qualify based on points.
+Third, Round 2 is the final round, where yellow blocks are added to the maze. The scoring and maze layout are different from Round 1.
+
+Q: What is the video submission round?
+A: In this round, you build a small maze with two curves and submit a video of your bot running on it.
+
+Q: What is the deadline for the video submission?
+A: The video submission deadline is 15th December 2026.
+
+Q: What are the details of the maze?
+A: The maze is made of a line that is 3 to 4 cm thick. In Round 2, yellow blocks of size 10 cm x 10 cm x 10 cm are placed on yellow squares. A block must be fully displaced from its square to count as a checkpoint.
+
+Q: What are the bot specifications?
+A: Your bot must be smaller than 20 cm x 20 cm. There is no height restriction. It must have a drive motor, a steering or turning mechanism, sensors to detect the maze, sensors to ignore other bots, and a power source.
+
+Q: Can I use a remote control?
+A: No. The bot must be fully autonomous and self-contained, so remote controls are not allowed.
+
+Q: Are there any restrictions on the bot?
+A: Yes. The bot must not use a combustion energy source. It must not jump over, fly over, climb, scratch, cut, burn, mark, damage or destroy the maze line. The judges may debar any machine that is likely to cause damage.
+
+Q: What is the prize pool?
+A: The total prize pool is Rs. 60,000.
+
+Q: What are the rules?
+A: Rules: the full rulebook is available as a PDF. Send it when asked for rules.

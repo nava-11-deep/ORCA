@@ -1,0 +1,13 @@
+Hi {{NAME}}! 👋
+
+Are you ready for RoboWars at Shaastra 2027? Two bots enter the arena and only one walks out.
+
+⚔️ Design and build a combat robot within the weight and safety limits
+📅 Date: 2nd and 3rd January, 2027
+📍 Venue: Open Air Theatre (OAT), IIT Madras
+👥 Team size: 1-5 Members
+🏆 Prizes worth ₹3,00,000
+
+Show off your strategy, your build quality and your driving skills in a head-to-head knockout.
+
+Register here: https://unstop.com/competitions/robowars-2027-iit-madras-1781011

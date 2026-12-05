@@ -1,0 +1,15 @@
+Hello {{NAME}}! 👋
+
+Shaastra 2027 is bringing back RoboRun, a race where your bot has to be fast, accurate and smart enough to finish the course before anyone else.
+
+🏁 Build an autonomous bot that handles the track, obstacles and turns on its own
+📅 Date: 6th January 2027
+📍 Venue: Student Activity Centre (SAC), IIT Madras
+👥 Team size: 1-5 Members
+🏆 Prizes worth ₹60,000
+
+Whether you're a first-timer or have been building bots for years, this is a great place to test your skills against the best teams.
+
+Register here: https://unstop.com/competitions/roborun-2027-iit-madras-1775922
+
+See you on the track! 🤖

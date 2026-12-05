@@ -1,0 +1,7 @@
+name,email,role,password,must_change_password
+Head 1,head1@example.edu,HEAD,REPLACE_WITH_TEMP_PASSWORD_1,true
+Head 2,head2@example.edu,HEAD,REPLACE_WITH_TEMP_PASSWORD_2,true
+Head 3,head3@example.edu,HEAD,REPLACE_WITH_TEMP_PASSWORD_3,true
+Coordinator 1,coord1@example.edu,COORDINATOR,REPLACE_WITH_TEMP_PASSWORD_4,true
+Coordinator 2,coord2@example.edu,COORDINATOR,REPLACE_WITH_TEMP_PASSWORD_5,true
+Volunteer 1,vol1@example.edu,VOLUNTEER,REPLACE_WITH_TEMP_PASSWORD_6,true

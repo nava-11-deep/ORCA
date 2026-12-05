@@ -1,0 +1,1112 @@
+/**
+ * ORCA | Central WhatsApp message classification and Google Sheets sync.
+ * Baileys sessions and socket connections run only in local-whatsapp-bot/.
+ * This service stays on the server so Gemini credentials and PostgreSQL access
+ * never need to be copied to a member's computer.
+ */
+const fs = require("fs");
+const path = require("path");
+const { google } = require("googleapis");
+
+const config = require("../config");
+const defaultDb = require("../db");
+
+const AI_DIR = path.join(__dirname, "..", "ai");
+const SYSTEM_PROMPT_FILE = path.join(AI_DIR, "system-prompt.txt");
+const EVENTS_DIR = path.join(AI_DIR, "events");
+
+const MODEL_CATEGORIES = [
+  "INTERESTED",
+  "NOT_INTERESTED",
+  "UNDECIDED",
+  "ANSWER_FAQ",
+  "GREETINGS",
+  "EXTRA_INFO_NEEDED",
+  "HUMAN_REVIEW",
+];
+
+const MESSAGE_CATEGORIES = [...MODEL_CATEGORIES, "API_FAILURE", "NO_REPLY"];
+const CONTACT_CATEGORY_VALUES = ["INTERESTED", "NOT_INTERESTED", "NO_REPLY", "UNDECIDED"];
+const CONFIDENCE_MINIMUM = 0.75;
+const MAX_CONTEXT_MESSAGES = 8;
+
+const CLASSIFICATION_HEADERS = [
+  "Classification ID", "Reply ID", "Event ID", "Event Name", "Contact Name",
+  "Phone Number", "Latest Reply", "Category", "Confidence", "Draft Reply",
+  "Reply Sent", "Last Updated", "Volunteer",
+];
+
+const MESSAGE_HEADERS = [
+  "Record ID", "Event ID", "Contact ID", "Contact Name", "Phone Number",
+  "Direction", "Channel", "Message", "Status", "Timestamp", "Owner",
+];
+
+const AUDIENCE_HEADERS = [
+  "Contact ID", "Event ID", "Event Name", "Name", "College", "Phone", "Email",
+  "Owner", "Intent", "Contact Category", "Opted Out", "Excluded", "Created At", "Updated At",
+];
+
+const TEAM_MEMBERS_HEADERS = [
+  "User ID", "Name", "Role", "Email", "Account Status",
+  "Assigned Participants", "Events Assigned", "Updated At",
+];
+
+const EVENT_TAB_HEADERS = [
+  "Participant ID", "Name", "College", "Phone", "Email",
+  "Assigned Volunteer", "Status Group", "Response Status",
+  "Opted Out", "Excluded", "Notes", "Updated At",
+];
+
+const STATUS_GROUP_ORDER = {
+  INTERESTED: 0,
+  NEED_TIME_TO_DECIDE: 1,
+  "PENDING / NOT_CONTACTED": 2,
+  NOT_INTERESTED: 3,
+};
+
+const INTERESTED_THANKS_MESSAGE =
+  "Thank you for your interest! We appreciate your enthusiasm and look forward to having you participate!";
+const NOT_INTERESTED_THANKS_MESSAGE =
+  "Thank you for letting us know. We respect your decision and appreciate your time.";
+const EXTRA_INFO_ACKNOWLEDGEMENT =
+  "Thanks for your question. We do not have that information available in the event details right now. Our team will check and get back to you.";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function normalizeDigits(value) {
+  return String(value || "").replace(/\D/g, "");
+}
+
+function lastTenDigits(value) {
+  const digits = normalizeDigits(value);
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+function formatE164IndiaOrRaw(value) {
+  const digits = normalizeDigits(value);
+  if (!digits) return null;
+  if (digits.length === 10) return `+91${digits}`;
+  return `+${digits}`;
+}
+
+function formatTimestamp(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  return d.toISOString().replace("T", " ").slice(0, 19);
+}
+
+function buildGreetingsReply(messageText) {
+  const text = String(messageText || "").trim().toLowerCase();
+  if (/\b(thanks?|thank you|thx|ty)\b/.test(text)) {
+    return "You're welcome! We're happy to help with event-related questions.";
+  }
+  if (/\b(have a nice day|have a great day|good night)\b/.test(text)) {
+    return "Thank you! Wishing you a great day too.";
+  }
+  return "Hello! Thanks for reaching out. We are happy to help with any event-related questions.";
+}
+
+function deriveConfidenceInt(confidence) {
+  const num = Number(confidence);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  const pct = num <= 1 ? Math.round(num * 100) : Math.round(num);
+  return Math.max(0, Math.min(100, pct));
+}
+
+function deriveConfidenceFloat(confidence) {
+  const num = Number(confidence);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return num > 1 ? Math.min(1, Number((num / 100).toFixed(2))) : Number(num.toFixed(2));
+}
+
+/**
+ * Maps Gemini classification categories -> ORCA PostgreSQL `intent_label` enum
+ * ('interested' | 'question' | 'undecided' | 'declined').
+ */
+function mapCategoriesToOrcaIntent(categories, existingIntent = null) {
+  const list = Array.isArray(categories) ? categories : [];
+  if (list.includes("NOT_INTERESTED")) return "declined";
+  if (list.includes("INTERESTED")) return "interested";
+  if (list.includes("ANSWER_FAQ") || list.includes("EXTRA_INFO_NEEDED")) return "question";
+  if (existingIntent === "interested" || existingIntent === "declined") {
+    return existingIntent;
+  }
+  return "undecided";
+}
+
+/**
+ * Maps Gemini classification categories -> Google Sheet Contact Category
+ * ('INTERESTED' | 'NOT_INTERESTED' | 'UNDECIDED' | 'NO_REPLY').
+ */
+function mapCategoriesToContactCategory(categories, existingCategory = "") {
+  const list = Array.isArray(categories) ? categories : [];
+  if (list.includes("INTERESTED")) return "INTERESTED";
+  if (list.includes("NOT_INTERESTED")) return "NOT_INTERESTED";
+  if (["INTERESTED", "NOT_INTERESTED"].includes(existingCategory)) {
+    return existingCategory;
+  }
+  return "UNDECIDED";
+}
+
+/**
+ * Resolves event folder assets (system-prompt.txt, faqs.txt, invite.txt, rules.pdf)
+ * combined with approved FAQs stored in PostgreSQL (`orca.faqs`).
+ */
+function loadEventPromptConfig(eventName, dbFaqs = []) {
+  const basePrompt = fs.existsSync(SYSTEM_PROMPT_FILE)
+    ? fs.readFileSync(SYSTEM_PROMPT_FILE, "utf8")
+    : "Classify incoming event participant WhatsApp messages into JSON {categories, confidence, auto_reply, attachment}.\nFAQ:\n{{FAQ}}";
+
+  let matchedFolder = null;
+  if (fs.existsSync(EVENTS_DIR)) {
+    const folders = fs
+      .readdirSync(EVENTS_DIR, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name);
+
+    const lowerEvent = String(eventName || "").toLowerCase();
+    matchedFolder =
+      folders.find((f) => lowerEvent.includes(f.toLowerCase()) || f.toLowerCase() === lowerEvent) ||
+      folders[0] ||
+      null;
+  }
+
+  let fileFaqs = "";
+  let inviteText = "";
+  let rulesFile = "";
+
+  if (matchedFolder) {
+    const folderPath = path.join(EVENTS_DIR, matchedFolder);
+    const faqFile = path.join(folderPath, "faqs.txt");
+    const invFile = path.join(folderPath, "invite.txt");
+    const pdfFile = path.join(folderPath, "rules.pdf");
+
+    if (fs.existsSync(faqFile)) fileFaqs = fs.readFileSync(faqFile, "utf8").trim();
+    if (fs.existsSync(invFile)) inviteText = fs.readFileSync(invFile, "utf8").trim();
+    if (fs.existsSync(pdfFile)) rulesFile = pdfFile;
+  }
+
+  const dbFaqLines = (Array.isArray(dbFaqs) ? dbFaqs : [])
+    .filter((f) => f && f.question && f.answer)
+    .map((f) => `Q: ${f.question}\nA: ${f.answer}`);
+
+  const mergedFaqSections = [];
+  if (dbFaqLines.length) mergedFaqSections.push(dbFaqLines.join("\n\n"));
+  if (fileFaqs) mergedFaqSections.push(fileFaqs);
+  const faqText = mergedFaqSections.join("\n\n").trim() || "No official FAQ entries provided yet.";
+
+  const systemPrompt = basePrompt.replace("{{FAQ}}", faqText);
+  return {
+    eventFolder: matchedFolder,
+    systemPrompt,
+    faqText,
+    inviteText,
+    rulesFile,
+  };
+}
+
+function isTemporaryGeminiFailure(error) {
+  return /failed \((400|401|403|404|429|500|502|503|504)\)|API_KEY_INVALID|PERMISSION_DENIED|RESOURCE_EXHAUSTED|fetch failed|network|timeout|ECONNRESET|ETIMEDOUT/i.test(
+    error?.message || ""
+  );
+}
+
+async function requestGeminiModel(model, apiKey, transcript, systemPrompt, fetchFn = global.fetch) {
+  if (typeof fetchFn !== "function") {
+    throw new Error("Global fetch is unavailable in this Node runtime.");
+  }
+
+  const body = {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: "user", parts: [{ text: transcript }] }],
+    generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
+  };
+
+  const response = await fetchFn(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify(body),
+    }
+  );
+
+  const responseText = await response.text();
+  let data;
+  try {
+    data = JSON.parse(responseText);
+  } catch {
+    throw new Error(`Gemini returned an unreadable response (${response.status}).`);
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `Gemini request failed (${response.status}): ${JSON.stringify(data).slice(0, 300)}`
+    );
+  }
+
+  const text = data.candidates?.[0]?.content?.parts
+    ?.map((part) => part.text || "")
+    .join("")
+    .trim();
+
+  if (!text) {
+    throw new Error("Gemini returned no classification text.");
+  }
+  return text;
+}
+
+async function askGemini(transcript, systemPrompt, options = {}) {
+  const primaryKey = options.apiKey || config.gemini.apiKey;
+  const fallbackKey = options.fallbackKey || config.gemini.fallbackKey;
+  const primaryModel = options.model || config.gemini.model;
+  const fallbackModel = options.fallbackModel || config.gemini.fallbackModel;
+  const fetchFn = options.fetchFn || global.fetch;
+
+  if (!primaryKey) {
+    throw new Error("Primary Gemini API key is missing.");
+  }
+
+  try {
+    return await requestGeminiModel(primaryModel, primaryKey, transcript, systemPrompt, fetchFn);
+  } catch (primaryError) {
+    if (!isTemporaryGeminiFailure(primaryError) || !fallbackKey) {
+      throw primaryError;
+    }
+    return await requestGeminiModel(
+      fallbackModel,
+      fallbackKey,
+      transcript,
+      systemPrompt,
+      fetchFn
+    );
+  }
+}
+
+async function classifyTranscript(transcript, eventConfig, options = {}) {
+  const apiFailure = {
+    categories: ["API_FAILURE"],
+    confidence: 0,
+    auto_reply: "",
+    attachment: "",
+  };
+
+  const humanReview = {
+    categories: ["HUMAN_REVIEW"],
+    confidence: 0,
+    auto_reply: "",
+    attachment: "",
+  };
+
+  if (!options.apiKey && !config.gemini.apiKey) {
+    return apiFailure;
+  }
+
+  const maxAttempts = options.maxAttempts || 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const raw = (await askGemini(transcript, eventConfig.systemPrompt, options))
+        .replace(/^```(?:json)?/i, "")
+        .replace(/```$/i, "")
+        .trim();
+
+      const parsed = JSON.parse(raw);
+      const confidence = Number(parsed.confidence);
+      const confNormalized = confidence > 1 ? confidence / 100 : confidence;
+
+      if (!Array.isArray(parsed.categories) || !Number.isFinite(confidence)) {
+        return apiFailure;
+      }
+
+      const categories = [...new Set(parsed.categories)];
+      if (categories.length === 0 || categories.some((c) => !MODEL_CATEGORIES.includes(c))) {
+        return apiFailure;
+      }
+
+      if (categories.includes("HUMAN_REVIEW")) {
+        return { categories: ["HUMAN_REVIEW"], confidence: confNormalized, auto_reply: "", attachment: "" };
+      }
+
+      const participation = categories.filter((c) =>
+        ["INTERESTED", "NOT_INTERESTED", "UNDECIDED"].includes(c)
+      );
+      if (participation.length > 1 || confNormalized < CONFIDENCE_MINIMUM) {
+        return { ...humanReview, confidence: confNormalized };
+      }
+
+      const result = {
+        categories,
+        confidence: confNormalized,
+        auto_reply:
+          categories.includes("ANSWER_FAQ") && typeof parsed.auto_reply === "string"
+            ? parsed.auto_reply.trim()
+            : "",
+        attachment:
+          categories.includes("ANSWER_FAQ") &&
+          parsed.attachment === "rules" &&
+          eventConfig.rulesFile &&
+          fs.existsSync(eventConfig.rulesFile)
+            ? "rules"
+            : "",
+      };
+
+      if (categories.includes("ANSWER_FAQ") && !result.auto_reply && !result.attachment) {
+        return { ...humanReview, confidence: confNormalized };
+      }
+
+      if (!categories.includes("ANSWER_FAQ")) {
+        result.auto_reply = "";
+        result.attachment = "";
+      }
+
+      return result;
+    } catch (err) {
+      if (
+        attempt < maxAttempts - 1 &&
+        /429|500|502|503|504|fetch failed|ECONNRESET|ETIMEDOUT|timeout|unreadable response|no classification text/i.test(
+          err.message
+        )
+      ) {
+        await sleep(options.retryDelayMs || 1500 * (attempt + 1));
+        continue;
+      }
+      return apiFailure;
+    }
+  }
+  return apiFailure;
+}
+
+function buildAutoReplyText({ categories, classification, incomingText, eventAutoReply }) {
+  if (!eventAutoReply) return "";
+  if (categories.includes("API_FAILURE") || categories.includes("HUMAN_REVIEW")) return "";
+
+  const parts = [];
+  if (categories.includes("GREETINGS") && !categories.includes("ANSWER_FAQ")) {
+    parts.push(buildGreetingsReply(incomingText));
+  }
+  if (categories.includes("ANSWER_FAQ") && classification.auto_reply) {
+    parts.push(classification.auto_reply);
+  }
+  if (categories.includes("INTERESTED")) {
+    parts.push(INTERESTED_THANKS_MESSAGE);
+  }
+  if (categories.includes("NOT_INTERESTED")) {
+    parts.push(NOT_INTERESTED_THANKS_MESSAGE);
+  }
+  if (categories.includes("EXTRA_INFO_NEEDED")) {
+    parts.push(EXTRA_INFO_ACKNOWLEDGEMENT);
+  }
+  return parts.filter(Boolean).join("\n\n");
+}
+
+/**
+ * Records an inbound WhatsApp message into `orca.inbound_replies`, classifies it
+ * using Gemini (or exact STOP rule), writes `orca.reply_classifications` so DB triggers
+ * update `orca.contacts.intent` + `contact_category`, and returns structured result.
+ */
+async function recordIncomingAndClassify({
+  eventId,
+  contactId = null,
+  phone = null,
+  jid = null,
+  lid = null,
+  body,
+  externalMessageId = null,
+  chatId = null,
+  messageType = "conversation",
+  receivedAt = new Date(),
+  volunteerId = null,
+  ownerId = null,
+  dbPool = defaultDb,
+  skipGemini = false,
+  geminiOptions = {},
+  deferAutoReply = false,
+}) {
+  const cleanBody = String(body || "").trim();
+  if (!eventId) throw new Error("eventId is required");
+  if (!cleanBody) throw new Error("Message body is required");
+
+  // Resolve event info & approved FAQs
+  const evRes = await dbPool.query(
+    `SELECT id, name, auto_reply_enabled, test_mode FROM orca.events WHERE id = $1`,
+    [eventId]
+  );
+  if (!evRes.rows.length) {
+    throw new Error("Event not found");
+  }
+  const eventRow = evRes.rows[0];
+
+  const faqRes = await dbPool.query(
+    `SELECT question, answer, topic FROM orca.faqs WHERE event_id = $1 AND status = 'approved'`,
+    [eventId]
+  );
+
+  // Locate contact by contactId, jid, lid, or last 10 phone digits
+  let contact = null;
+  if (contactId) {
+    const cRes = await dbPool.query(
+      `SELECT * FROM orca.contacts
+       WHERE id = $1 AND event_id = $2
+         AND personal_data_deleted_at IS NULL
+         AND ($3::uuid IS NULL OR owner_id = $3)`,
+      [contactId, eventId, ownerId]
+    );
+    contact = cRes.rows[0] || null;
+  }
+  if (!contact && (jid || lid || phone)) {
+    const last10 = lastTenDigits(phone || (jid ? jid.split("@")[0] : ""));
+    const cRes = await dbPool.query(
+      `SELECT * FROM orca.contacts
+       WHERE event_id = $1 AND personal_data_deleted_at IS NULL
+         AND (
+           ($2::text IS NOT NULL AND whatsapp_jid = $2)
+           OR ($3::text IS NOT NULL AND whatsapp_lid = $3)
+           OR ($4::text <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $4)
+         )
+         AND ($5::uuid IS NULL OR owner_id = $5)
+       LIMIT 1`,
+      [eventId, jid, lid, last10, ownerId]
+    );
+    contact = cRes.rows[0] || null;
+  }
+
+  if (!contact) {
+    return { matched: false, reason: "Contact not found in event" };
+  }
+
+  // Update whatsapp_jid / whatsapp_lid if newly discovered
+  if ((jid && contact.whatsapp_jid !== jid) || (lid && contact.whatsapp_lid !== lid)) {
+    await dbPool.query(
+      `UPDATE orca.contacts
+       SET whatsapp_jid = COALESCE($2, whatsapp_jid),
+           whatsapp_lid = COALESCE($3, whatsapp_lid)
+       WHERE id = $1 AND ($4::uuid IS NULL OR owner_id = $4)`,
+      [contact.id, jid, lid, ownerId]
+    );
+  }
+
+  // Idempotency check on external_message_id
+  if (externalMessageId) {
+    const dupRes = await dbPool.query(
+      `SELECT id FROM orca.inbound_replies WHERE event_id = $1 AND external_message_id = $2`,
+      [eventId, externalMessageId]
+    );
+    if (dupRes.rows.length) {
+      return { matched: true, duplicate: true, replyId: dupRes.rows[0].id, contactId: contact.id };
+    }
+  }
+
+  // Insert inbound_replies row
+  const insertReplyRes = await dbPool.query(
+    `INSERT INTO orca.inbound_replies
+       (event_id, contact_id, channel, body, external_message_id, chat_id, message_type, volunteer_id, received_at)
+     VALUES ($1, $2, 'whatsapp', $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (event_id, external_message_id)
+       WHERE external_message_id IS NOT NULL DO NOTHING
+     RETURNING id`,
+    [
+      eventId,
+      contact.id,
+      cleanBody,
+      externalMessageId,
+      chatId || jid || lid,
+      messageType,
+      volunteerId || contact.owner_id,
+      receivedAt,
+    ]
+  );
+  if (!insertReplyRes.rows.length) {
+    const duplicateRes = await dbPool.query(
+      `SELECT id FROM orca.inbound_replies WHERE event_id = $1 AND external_message_id = $2`,
+      [eventId, externalMessageId]
+    );
+    if (duplicateRes.rows.length) {
+      return { matched: true, duplicate: true, replyId: duplicateRes.rows[0].id, contactId: contact.id };
+    }
+    throw new Error("Inbound message could not be recorded; please retry");
+  }
+  const replyId = insertReplyRes.rows[0].id;
+
+const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
+  let classification;
+  if (isStop) {
+    classification = {
+      categories: ["NOT_INTERESTED"],
+      confidence: 1,
+      auto_reply: "",
+      attachment: "",
+    };
+  } else if (skipGemini) {
+    classification = {
+      categories: ["UNDECIDED"],
+      confidence: 0.5,
+      auto_reply: "",
+      attachment: "",
+    };
+  } else {
+    // Load context history (up to MAX_CONTEXT_MESSAGES)
+    const histRes = await dbPool.query(
+      `SELECT 'Student' AS speaker, body, received_at AS ts FROM orca.inbound_replies WHERE contact_id = $1 AND id <> $2
+       UNION ALL
+       SELECT 'Team' AS speaker, COALESCE(camp.body_template, 'Invitation sent') AS body, COALESCE(cm.sent_at, cm.queued_at) AS ts
+       FROM orca.campaign_messages cm
+       LEFT JOIN orca.campaigns camp ON camp.id = cm.campaign_id
+       WHERE cm.contact_id = $1
+       ORDER BY ts DESC
+       LIMIT $3`,
+      [contact.id, replyId, MAX_CONTEXT_MESSAGES]
+    );
+    const contextLines = histRes.rows
+      .reverse()
+      .map((r) => `${r.speaker}: ${r.body}`)
+      .join("\n");
+
+    const transcript = [
+      "PREVIOUS CONVERSATION (CONTEXT ONLY - DO NOT CLASSIFY THESE MESSAGES):",
+      contextLines || "(none)",
+      "",
+      "NEW MESSAGES TO CLASSIFY (CLASSIFY ONLY THESE MESSAGES):",
+      `Student: ${cleanBody}`,
+    ].join("\n");
+
+    const eventConfig = loadEventPromptConfig(eventRow.name, faqRes.rows);
+    classification = await classifyTranscript(transcript, eventConfig, geminiOptions);
+  }
+
+  const categories = classification.categories || ["HUMAN_REVIEW"];
+  const orcaIntent = isStop
+    ? "opted_out"
+    : mapCategoriesToOrcaIntent(categories, contact.intent);
+  const newContactCategory = isStop
+    ? "NOT_INTERESTED"
+    : mapCategoriesToContactCategory(categories, contact.contact_category);
+  const confInt = deriveConfidenceInt(classification.confidence);
+  const autoReplyText = buildAutoReplyText({
+    categories,
+    classification,
+    incomingText: cleanBody,
+    eventAutoReply: eventRow.auto_reply_enabled && !eventRow.test_mode,
+  });
+
+  await dbPool.withTransaction(async (client) => {
+    await client.query(
+      `INSERT INTO orca.reply_classifications
+         (reply_id, intent, confidence, source, model_version, latest_reply, category, draft_reply, reply_sent, volunteer_id)
+       VALUES ($1, $2, $3, 'orca', $4, $5, $6, $7, $8, $9)`,
+      [
+        replyId,
+        orcaIntent,
+        confInt,
+        isStop ? "rule_stop" : skipGemini ? "fallback_stub" : config.gemini.model,
+        cleanBody,
+        categories.join(", "),
+        classification.auto_reply || autoReplyText || null,
+        Boolean(autoReplyText) && !deferAutoReply,
+        volunteerId || contact.owner_id,
+      ]
+    );
+
+    await client.query(
+      `UPDATE orca.contacts SET contact_category = $2 WHERE id = $1`,
+      [contact.id, newContactCategory]
+    );
+
+    if (autoReplyText && !deferAutoReply) {
+      await client.query(
+        `INSERT INTO orca.reply_answers (reply_id, answered_by, faq_id, body, was_auto, sent_at)
+         VALUES ($1, NULL, NULL, $2, true, now())`,
+        [replyId, autoReplyText]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, detail)
+       VALUES ($1, $2, $3, 'ORCA AI', 'reply', $4)`,
+      [
+        eventId,
+        contact.id,
+        volunteerId || contact.owner_id,
+        `WhatsApp reply classified as ${categories.join(", ")} (${confInt}% confidence)`,
+      ]
+    );
+  });
+
+  return {
+    matched: true,
+    duplicate: false,
+    replyId,
+    contactId: contact.id,
+    categories,
+    orcaIntent,
+    contactCategory: isStop ? "NOT_INTERESTED" : newContactCategory,
+    confidence: confInt,
+    draftReply: classification.auto_reply || autoReplyText || "",
+    autoReplyText,
+    attachment: classification.attachment || "",
+  };
+}
+
+/**
+ * Builds authenticated Google Sheets API v4 client from env var or optional local file.
+ */
+function createSheetsClient() {
+  const spreadsheetId = config.sheets.spreadsheetId;
+  const rawJson = config.sheets.serviceAccountJson;
+
+  if (!spreadsheetId || !rawJson) {
+    return null;
+  }
+
+  let credentials;
+  try {
+    credentials = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+  } catch {
+    throw new Error("GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON");
+  }
+
+  const auth = new google.auth.GoogleAuth({
+    credentials,
+    scopes: ["https://www.googleapis.com/auth/spreadsheets"],
+  });
+
+  return {
+    spreadsheetId,
+    sheets: google.sheets({ version: "v4", auth }),
+  };
+}
+
+/**
+ * One-way Google Sheets mirror: PostgreSQL is authoritative and Sheets is read-only reporting.
+ * - Tab 1: TEAM MEMBERS (HEAD, COORDINATOR, VOLUNTEER — never passwords/tokens)
+ * - Event-specific tabs (one tab per event, grouped by INTERESTED, NOT_INTERESTED, NEED_TIME_TO_DECIDE, PENDING / NOT_CONTACTED)
+ * - Plus ORCA Messages and ORCA Classifications audit tabs
+ */
+const activeSheetSyncs = new Set();
+
+function sanitizeSheetTitle(rawTitle, usedTitles = new Set(), fallbackSuffix = "") {
+  let clean = String(rawTitle || "Event")
+    .replace(/[\[\]:*?\/\\]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) clean = "Event";
+  if (clean.length > 90) clean = clean.slice(0, 90).trim();
+  let candidate = clean;
+  if (usedTitles.has(candidate.toLowerCase())) {
+    const suffix = fallbackSuffix ? ` (${fallbackSuffix})` : ` (${usedTitles.size + 1})`;
+    candidate = `${clean.slice(0, Math.max(1, 98 - suffix.length)).trim()}${suffix}`;
+  }
+  usedTitles.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function mapResponseStatusGroup(row) {
+  if (row.is_opted_out || row.response_status === "NOT_INTERESTED" || row.intent === "declined") {
+    return { group: "NOT_INTERESTED", status: row.is_opted_out ? "OPTED_OUT (NOT_INTERESTED)" : "NOT_INTERESTED" };
+  }
+  if (row.response_status === "INTERESTED" || row.intent === "interested") {
+    return { group: "INTERESTED", status: "INTERESTED" };
+  }
+  if (row.response_status === "NEED_TIME_TO_DECIDE" || row.intent === "undecided") {
+    return { group: "NEED_TIME_TO_DECIDE", status: "NEED_TIME_TO_DECIDE" };
+  }
+  if (row.response_status === "PENDING") {
+    return { group: "PENDING / NOT_CONTACTED", status: "PENDING" };
+  }
+  return { group: "PENDING / NOT_CONTACTED", status: "NOT_CONTACTED" };
+}
+
+async function withSheetsRetry(fn, { maxAttempts = 3, baseDelayMs = 800 } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      const status = err?.code || err?.response?.status;
+      const retryable =
+        status === 429 ||
+        (Number(status) >= 500 && Number(status) < 600) ||
+        /ECONNRESET|ETIMEDOUT|timeout|network|rateLimitExceeded/i.test(err?.message || "");
+      if (!retryable || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      await sleep(baseDelayMs * (2 ** attempt));
+    }
+  }
+  throw lastError;
+}
+
+async function ensureTabsExist({ sheets, spreadsheetId, titles }) {
+  const meta = await withSheetsRetry(() => sheets.spreadsheets.get({ spreadsheetId }));
+  const existingTitles = new Set(
+    (meta.data?.sheets || []).map((s) => s.properties?.title).filter(Boolean)
+  );
+  const missing = titles.filter((t) => !existingTitles.has(t));
+  if (missing.length > 0) {
+    await withSheetsRetry(() =>
+      sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          requests: missing.map((title) => ({ addSheet: { properties: { title } } })),
+        },
+      })
+    );
+  }
+}
+
+async function replaceTabRows({ sheets, spreadsheetId, title, headers, rows }) {
+  const escaped = `'${title.replace(/'/g, "''")}'`;
+  const existing = await withSheetsRetry(() =>
+    sheets.spreadsheets.values.get({ spreadsheetId, range: `${escaped}!A:Z` })
+  );
+  const existingValues = existing.data?.values || [];
+  const previousRowCount = existingValues.length;
+
+  // Deduplicate by stable ID in column 0 so re-running never creates duplicate rows
+  const deduped = new Map();
+  for (const row of rows) {
+    if (row[0]) deduped.set(String(row[0]), row);
+  }
+  const values = [headers, ...deduped.values()];
+
+  await withSheetsRetry(() =>
+    sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `${escaped}!A1`,
+      valueInputOption: "RAW",
+      requestBody: { values },
+    })
+  );
+
+  if (previousRowCount > values.length) {
+    await withSheetsRetry(() =>
+      sheets.spreadsheets.values.clear({
+        spreadsheetId,
+        range: `${escaped}!A${values.length + 1}:Z${previousRowCount}`,
+      })
+    );
+  }
+  return deduped.size;
+}
+
+async function replaceEventRows({ sheets, spreadsheetId, title, headers, eventId, rows, eventColumn = 1 }) {
+  const range = `'${title.replace(/'/g, "''")}'!A:Z`;
+  const existing = await withSheetsRetry(() => sheets.spreadsheets.values.get({ spreadsheetId, range }));
+  const existingValues = existing.data?.values || [];
+  const oldRows = existingValues.slice(1);
+  const sameSchema = JSON.stringify(existingValues[0] || []) === JSON.stringify(headers);
+  const otherEventRows = sameSchema
+    ? oldRows.filter((row) => row[0] && row[eventColumn] && String(row[eventColumn]) !== String(eventId))
+    : [];
+  const merged = new Map();
+  for (const row of otherEventRows) {
+    if (row[0]) merged.set(String(row[0]), row);
+  }
+  for (const row of rows) {
+    if (row[0]) merged.set(String(row[0]), row);
+  }
+  const values = [headers, ...merged.values()];
+  await withSheetsRetry(() =>
+    sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `'${title.replace(/'/g, "''")}'!A1`,
+      valueInputOption: "RAW",
+      requestBody: { values },
+    })
+  );
+  const previousRowCount = oldRows.length + 1;
+  if (previousRowCount > values.length) {
+    await withSheetsRetry(() =>
+      sheets.spreadsheets.values.clear({
+        spreadsheetId,
+        range: `'${title.replace(/'/g, "''")}'!A${values.length + 1}:Z${previousRowCount}`,
+      })
+    );
+  }
+  return rows.length;
+}
+
+async function syncAllToGoogleSheets({
+  eventId = null,
+  triggeredBy = null,
+  volunteerName = "Admin",
+  dbPool = defaultDb,
+  sheetsClientOverride = null,
+} = {}) {
+  const syncKey = eventId || "__all__";
+  if (activeSheetSyncs.has(syncKey)) {
+    return { configured: true, synced: false, skipped: true, reason: "sync_already_running" };
+  }
+
+  const client = sheetsClientOverride || createSheetsClient();
+  if (!client) {
+    return {
+      configured: false,
+      synced: false,
+      message: "Google Sheets credentials are not configured. Set GOOGLE_SERVICE_ACCOUNT_JSON and SPREADSHEET_ID environment variables.",
+    };
+  }
+
+  activeSheetSyncs.add(syncKey);
+  try {
+    const { sheets, spreadsheetId } = client;
+
+    // 1. Query all events to sync
+    const eventsRes = await dbPool.query(
+      eventId
+        ? "SELECT id, name, closed_at FROM orca.events WHERE id = $1 ORDER BY created_at ASC"
+        : "SELECT id, name, closed_at FROM orca.events ORDER BY created_at ASC",
+      eventId ? [eventId] : []
+    );
+
+    const allEventsRes = await dbPool.query("SELECT id, name FROM orca.events ORDER BY created_at ASC");
+    const usedTitles = new Set(["team members", "orca messages", "orca classifications"]);
+    const eventTabNames = new Map();
+    for (const ev of allEventsRes.rows) {
+      eventTabNames.set(ev.id, sanitizeSheetTitle(ev.name, usedTitles, ev.id.slice(0, 6)));
+    }
+
+    const requiredTitles = [
+      "TEAM MEMBERS",
+      ...eventsRes.rows.map((ev) => eventTabNames.get(ev.id)),
+      "ORCA Messages",
+      "ORCA Classifications",
+    ];
+    await ensureTabsExist({ sheets, spreadsheetId, titles: requiredTitles });
+
+    // 2. Sync TEAM MEMBERS tab (no sensitive credentials exposed)
+    const teamRes = await dbPool.query(
+      `SELECT u.id, u.name, u.role::text AS role, u.email, u.is_active, u.updated_at,
+              (SELECT COUNT(*)::int FROM orca.contacts c WHERE c.owner_id = u.id AND c.personal_data_deleted_at IS NULL) AS assigned_count,
+              COALESCE((SELECT string_agg(e.name, ', ' ORDER BY e.created_at)
+                        FROM orca.event_members em JOIN orca.events e ON e.id = em.event_id
+                        WHERE em.user_id = u.id), '') AS event_names
+       FROM orca.users u
+       ORDER BY CASE u.role WHEN 'head' THEN 0 WHEN 'coordinator' THEN 1 ELSE 2 END, u.name ASC`
+    );
+    const teamRows = teamRes.rows.map((u) => [
+      u.id,
+      u.name,
+      String(u.role || "volunteer").toUpperCase(),
+      u.email,
+      u.is_active ? "Active" : "Inactive",
+      Number(u.assigned_count || 0),
+      u.role === "head" || u.role === "coordinator" ? (u.event_names || "All events") : u.event_names,
+      formatTimestamp(u.updated_at),
+    ]);
+    const teamRowsWritten = await replaceTabRows({
+      sheets,
+      spreadsheetId,
+      title: "TEAM MEMBERS",
+      headers: TEAM_MEMBERS_HEADERS,
+      rows: teamRows,
+    });
+
+    // 3. Sync each event tab + message/classification tabs
+    let totalParticipantRows = 0;
+    let totalMessageRows = 0;
+    let totalClassificationRows = 0;
+
+    for (const ev of eventsRes.rows) {
+      const tabTitle = eventTabNames.get(ev.id);
+      const participantsRes = await dbPool.query(
+        `SELECT c.id, c.name, c.college, c.phone, c.email,
+                COALESCE(u.name, 'Unassigned') AS owner_name,
+                c.intent::text AS intent, c.response_status::text AS response_status,
+                c.is_opted_out, c.is_excluded, COALESCE(c.notes, '') AS notes, c.updated_at
+         FROM orca.contacts c
+         LEFT JOIN orca.users u ON u.id = c.owner_id
+         WHERE c.event_id = $1 AND c.personal_data_deleted_at IS NULL
+         ORDER BY c.created_at ASC, c.id ASC`,
+        [ev.id]
+      );
+
+      const groupedRows = participantsRes.rows
+        .map((r) => {
+          const { group, status } = mapResponseStatusGroup(r);
+          return {
+            order: STATUS_GROUP_ORDER[group] ?? 9,
+            row: [
+              r.id,
+              r.name,
+              r.college || "",
+              r.phone || "",
+              r.email || "",
+              r.owner_name,
+              group,
+              status,
+              Boolean(r.is_opted_out),
+              Boolean(r.is_excluded),
+              r.notes,
+              formatTimestamp(r.updated_at),
+            ],
+          };
+        })
+        .sort((a, b) => a.order - b.order || String(a.row[1]).localeCompare(String(b.row[1])))
+        .map((x) => x.row);
+
+      totalParticipantRows += await replaceTabRows({
+        sheets,
+        spreadsheetId,
+        title: tabTitle,
+        headers: EVENT_TAB_HEADERS,
+        rows: groupedRows,
+      });
+
+      const messagesRes = await dbPool.query(
+        `SELECT 'campaign:' || cm.id::text AS record_id, ca.event_id, c.id AS contact_id,
+                c.name AS contact_name, COALESCE(c.phone, '') AS phone, 'outbound' AS direction,
+                cm.channel::text AS channel, ca.body_template AS message, cm.status::text AS status,
+                COALESCE(cm.sent_at, cm.queued_at) AS occurred_at,
+                COALESCE(u.name, '') AS owner_name
+         FROM orca.campaign_messages cm
+         JOIN orca.campaigns ca ON ca.id = cm.campaign_id
+         JOIN orca.contacts c ON c.id = cm.contact_id
+         LEFT JOIN orca.users u ON u.id = COALESCE(cm.volunteer_id, ca.created_by)
+         WHERE ca.event_id = $1 AND c.personal_data_deleted_at IS NULL
+         UNION ALL
+         SELECT 'inbound:' || ir.id::text, ir.event_id, c.id, c.name, COALESCE(c.phone, ''),
+                'inbound', ir.channel::text, ir.body, 'received', ir.received_at,
+                COALESCE(u.name, '')
+         FROM orca.inbound_replies ir
+         JOIN orca.contacts c ON c.id = ir.contact_id
+         LEFT JOIN orca.users u ON u.id = COALESCE(ir.volunteer_id, c.owner_id)
+         WHERE ir.event_id = $1 AND c.personal_data_deleted_at IS NULL
+         UNION ALL
+         SELECT 'answer:' || ra.id::text, ir.event_id, c.id, c.name, COALESCE(c.phone, ''),
+                'outbound', 'whatsapp', ra.body, ra.status::text,
+                COALESCE(ra.sent_at, ir.received_at), COALESCE(u.name, '')
+         FROM orca.reply_answers ra
+         JOIN orca.inbound_replies ir ON ir.id = ra.reply_id
+         JOIN orca.contacts c ON c.id = ir.contact_id
+         LEFT JOIN orca.users u ON u.id = ra.answered_by
+         WHERE ir.event_id = $1 AND c.personal_data_deleted_at IS NULL
+         ORDER BY occurred_at, record_id`,
+        [ev.id]
+      );
+      const messageRows = messagesRes.rows.map((r) => [
+        r.record_id, r.event_id, r.contact_id, r.contact_name, r.phone, r.direction,
+        r.channel, r.message, r.status, formatTimestamp(r.occurred_at), r.owner_name,
+      ]);
+
+      const classificationsRes = await dbPool.query(
+        `SELECT rc.id AS classification_id, ir.id AS reply_id, c.event_id, e.name AS event_name,
+                c.name AS contact_name, COALESCE(c.phone, '') AS phone,
+                COALESCE(rc.latest_reply, ir.body) AS latest_reply,
+                COALESCE(rc.category, UPPER(rc.intent::text)) AS category,
+                rc.confidence, COALESCE(rc.draft_reply, '') AS draft_reply,
+                rc.reply_sent, rc.created_at, COALESCE(u.name, $2) AS volunteer_name
+         FROM orca.reply_classifications rc
+         JOIN orca.inbound_replies ir ON ir.id = rc.reply_id
+         JOIN orca.contacts c ON c.id = ir.contact_id
+         JOIN orca.events e ON e.id = c.event_id
+         LEFT JOIN orca.users u ON u.id = COALESCE(rc.volunteer_id, c.owner_id)
+         WHERE c.event_id = $1 AND c.personal_data_deleted_at IS NULL
+         ORDER BY rc.created_at, rc.id`,
+        [ev.id, volunteerName]
+      );
+      const classificationRows = classificationsRes.rows.map((r) => [
+        r.classification_id, r.reply_id, r.event_id, r.event_name, r.contact_name, r.phone,
+        r.latest_reply || "", r.category || "", deriveConfidenceFloat(r.confidence),
+        r.draft_reply || "", Boolean(r.reply_sent), formatTimestamp(r.created_at), r.volunteer_name,
+      ]);
+
+      totalMessageRows += await replaceEventRows({
+        sheets,
+        spreadsheetId,
+        title: "ORCA Messages",
+        headers: MESSAGE_HEADERS,
+        eventId: ev.id,
+        rows: messageRows,
+      });
+      totalClassificationRows += await replaceEventRows({
+        sheets,
+        spreadsheetId,
+        title: "ORCA Classifications",
+        headers: CLASSIFICATION_HEADERS,
+        eventId: ev.id,
+        rows: classificationRows,
+        eventColumn: 2,
+      });
+    }
+
+    const totalWritten = teamRowsWritten + totalParticipantRows + totalMessageRows + totalClassificationRows;
+    await dbPool
+      .query(
+        `INSERT INTO orca.sheet_sync_runs (event_id, scope, status, rows_written, triggered_by)
+         VALUES ($1, $2, 'success', $3, $4)`,
+        [eventId, eventId ? "event" : "all", totalWritten, triggeredBy]
+      )
+      .catch(() => {});
+
+    return {
+      ok: true,
+      configured: true,
+      synced: true,
+      direction: "ORCA_TO_GOOGLE_SHEETS",
+      spreadsheetId,
+      teamRows: teamRowsWritten,
+      audienceRows: totalParticipantRows,
+      participantRows: totalParticipantRows,
+      messageRows: totalMessageRows,
+      classificationRows: totalClassificationRows,
+      syncedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    const message = String(err?.message || "Sheets sync failed");
+    await dbPool
+      .query(
+        `INSERT INTO orca.sheet_sync_runs (event_id, scope, status, rows_written, error_message, triggered_by)
+         VALUES ($1, $2, 'failed', 0, $3, $4)`,
+        [eventId, eventId ? "event" : "all", message.slice(0, 500), triggeredBy]
+      )
+      .catch(() => {});
+    console.warn("[ORCA] Google Sheets sync error (non-blocking):", message);
+    return {
+      ok: false,
+      configured: true,
+      synced: false,
+      error: message,
+    };
+  } finally {
+    activeSheetSyncs.delete(syncKey);
+  }
+}
+
+async function syncWithGoogleSheet({ eventId, volunteerName = "Volunteer", dbPool = defaultDb, sheetsClientOverride = null }) {
+  return syncAllToGoogleSheets({
+    eventId,
+    volunteerName,
+    dbPool,
+    sheetsClientOverride,
+  });
+}
+
+module.exports = {
+  MODEL_CATEGORIES,
+  MESSAGE_CATEGORIES,
+  CONTACT_CATEGORY_VALUES,
+  CLASSIFICATION_HEADERS,
+  MESSAGE_HEADERS,
+  AUDIENCE_HEADERS,
+  TEAM_MEMBERS_HEADERS,
+  EVENT_TAB_HEADERS,
+  sanitizeSheetTitle,
+  mapResponseStatusGroup,
+  normalizeDigits,
+  lastTenDigits,
+  formatE164IndiaOrRaw,
+  deriveConfidenceInt,
+  deriveConfidenceFloat,
+  mapCategoriesToOrcaIntent,
+  mapCategoriesToContactCategory,
+  loadEventPromptConfig,
+  classifyTranscript,
+  buildAutoReplyText,
+  recordIncomingAndClassify,
+  createSheetsClient,
+  syncWithGoogleSheet,
+  syncAllToGoogleSheets,
+};

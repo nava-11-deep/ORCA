@@ -1,0 +1,19 @@
+{
+  "eventName": "Tech Fest 2027",
+  "events": [
+    {
+      "name": "Tech Fest 2027",
+      "eventDate": "2027-02-15",
+      "registrationLink": "https://example.edu/register",
+      "testMode": true
+    }
+  ],
+  "members": [
+    { "name": "Head 1", "email": "head1@example.edu", "role": "HEAD", "password": "REPLACE_WITH_TEMP_PASSWORD_1", "mustChangePassword": true },
+    { "name": "Head 2", "email": "head2@example.edu", "role": "HEAD", "password": "REPLACE_WITH_TEMP_PASSWORD_2", "mustChangePassword": true },
+    { "name": "Head 3", "email": "head3@example.edu", "role": "HEAD", "password": "REPLACE_WITH_TEMP_PASSWORD_3", "mustChangePassword": true },
+    { "name": "Coordinator 1", "email": "coord1@example.edu", "role": "COORDINATOR", "password": "REPLACE_WITH_TEMP_PASSWORD_4", "mustChangePassword": true },
+    { "name": "Coordinator 2", "email": "coord2@example.edu", "role": "COORDINATOR", "password": "REPLACE_WITH_TEMP_PASSWORD_5", "mustChangePassword": true },
+    { "name": "Volunteer 1", "email": "vol1@example.edu", "role": "VOLUNTEER", "password": "REPLACE_WITH_TEMP_PASSWORD_6", "mustChangePassword": true }
+  ]
+}

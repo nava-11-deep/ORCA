@@ -1,0 +1,44 @@
+{
+  "name": "orca-backend",
+  "version": "2.0.0",
+  "description": "ORCA - Internal event outreach, participant allocation, and reply management platform",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --env-file-if-exists=.env --watch src/server.js",
+    "migrate": "node --env-file-if-exists=.env scripts/migrate.js",
+    "seed-team": "node --env-file-if-exists=.env scripts/seed_team.js",
+    "setup-test-db": "node --env-file=.env.test scripts/setup-test-db.js",
+    "test": "node --env-file=.env.test --test --test-concurrency=1 tests/**/*.test.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "argon2": "^0.45.2",
+    "cookie-parser": "^1.4.7",
+    "csv-parse": "^7.0.3",
+    "exceljs": "^4.4.0",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "googleapis": "^191.0.0",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "supertest": "^7.3.2"
+  },
+  "allowScripts": {
+    "argon2@0.45.2": true,
+    "protobufjs@7.6.6": true
+  },
+  "overrides": {
+    "exceljs": {
+      "uuid": "11.1.1"
+    }
+  }
+}
