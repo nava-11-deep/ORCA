@@ -11,7 +11,9 @@ const assert = require("node:assert/strict");
 const request = require("supertest");
 
 const app = require("../src/app");
+const config = require("../src/config");
 const db = require("../src/db");
+const storage = require("../src/services/storage");
 const aiBot = require("../src/services/aiWhatsappBot");
 const { classifyReply } = require("../src/services/replyClassifier");
 const {
@@ -359,5 +361,167 @@ describe("Regression Suite: Status Transitions, Activity Log, Human Review & Rul
     });
     assert.ok(capturedSystemPrompt.includes(customRuleText));
     assert.equal(aiRes.draftReply, "Check-in opens strictly at 7:30 AM at OAT Gate 2.");
+  });
+
+  test("Cloudinary raw/upload & raw/destroy PDF helpers work cleanly", async () => {
+    const origCloud = { ...config.storage.cloudinary };
+    config.storage.cloudinary.cloudName = "demo-cloud";
+    config.storage.cloudinary.apiKey = "123456";
+    config.storage.cloudinary.apiSecret = "secret-xyz";
+    config.storage.cloudinary.folder = "orca-test";
+
+    const calls = [];
+    const mockFetch = async (url) => {
+      calls.push(url);
+      if (url.endsWith("/raw/upload")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            public_id: "orca-test/rulebooks/ev1/doc.pdf",
+            secure_url: "https://res.cloudinary.com/demo-cloud/raw/upload/v1/orca-test/rulebooks/ev1/doc.pdf",
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: "ok" }) };
+    };
+
+    try {
+      const pdfBuf = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF");
+      const up = await storage.uploadRulebookPdf({
+        eventId: fixture.event.id,
+        file: { originalname: "Robowars Rules.pdf", mimetype: "application/pdf", buffer: pdfBuf },
+        fetchFn: mockFetch,
+      });
+      assert.equal(up.storageProvider, "cloudinary");
+      assert.ok(up.publicUrl.endsWith(".pdf"));
+      assert.ok(calls[0].includes("/raw/upload"));
+
+      await storage.deleteRulebookPdf({ publicId: up.publicId, fetchFn: mockFetch });
+      assert.ok(calls[1].includes("/raw/destroy"));
+    } finally {
+      Object.assign(config.storage.cloudinary, origCloud);
+    }
+  });
+
+  test("Rulebook PDF upload/get/delete endpoints, REQUEST_RULEBOOK auto-reply, missing PDF fallback & worker document payload", async () => {
+    const coordCookie = getAuthCookie(fixture.coordinator);
+    const volCookie = getAuthCookie(fixture.volunteer);
+    const pdfBytes = Buffer.from("%PDF-1.4\n1 0 obj\n<< /Title (Rulebook) >>\nendobj\n%%EOF");
+
+    // 1. Before any PDF is uploaded, requesting rulebook preserves INTERESTED and routes to HUMAN_REVIEW
+    const missingRes = await aiBot.recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: contactA.id,
+      body: "Can you send me the rulebook?",
+      externalMessageId: "rb-pdf-missing-1",
+      dbPool: db,
+      skipGemini: true,
+    });
+    assert.ok(missingRes.categories.includes("REQUEST_RULEBOOK"));
+    assert.ok(missingRes.categories.includes("HUMAN_REVIEW"));
+    assert.equal(missingRes.reviewStatus, "pending");
+    assert.equal(missingRes.responseStatus, "INTERESTED"); // preserved!
+    assert.ok(missingRes.draftReply.includes("no rulebook PDF is uploaded"));
+
+    // 2. Non-PDF upload rejected (400) & Volunteer rejected (403)
+    const badRes = await request(app)
+      .post(`/api/events/${fixture.event.id}/rulebook-pdf`)
+      .set("Cookie", coordCookie)
+      .attach("file", Buffer.from("not a pdf"), { filename: "notes.txt", contentType: "text/plain" });
+    assert.equal(badRes.status, 400);
+
+    const volTry = await request(app)
+      .post(`/api/events/${fixture.event.id}/rulebook-pdf`)
+      .set("Cookie", volCookie)
+      .attach("file", pdfBytes, { filename: "Official_Rulebook.pdf", contentType: "application/pdf" });
+    assert.equal(volTry.status, 403);
+
+    // 3. Coordinator uploads PDF rulebook cleanly
+    const upRes = await request(app)
+      .post(`/api/events/${fixture.event.id}/rulebook-pdf`)
+      .set("Cookie", coordCookie)
+      .attach("file", pdfBytes, { filename: "TechFest_2026_Rulebook.pdf", contentType: "application/pdf" });
+    assert.equal(upRes.status, 200);
+    assert.equal(upRes.body.ok, true);
+    assert.ok(upRes.body.rulebook_pdf_url);
+    assert.equal(upRes.body.rulebook_pdf_filename, "TechFest_2026_Rulebook.pdf");
+
+    // GET /api/events/:eventId/rulebook-pdf and GET /api/rulebook include PDF metadata
+    const getPdf = await request(app)
+      .get(`/api/events/${fixture.event.id}/rulebook-pdf`)
+      .set("Cookie", volCookie);
+    assert.equal(getPdf.status, 200);
+    assert.equal(getPdf.body.rulebook_pdf_filename, "TechFest_2026_Rulebook.pdf");
+
+    const getRb = await request(app)
+      .get("/api/rulebook")
+      .set("Cookie", volCookie)
+      .set("X-Event-Id", fixture.event.id);
+    assert.equal(getRb.status, 200);
+    assert.equal(getRb.body.rulebook.rulebook_pdf_filename, "TechFest_2026_Rulebook.pdf");
+
+    // 4. Pair worker, turn test_mode off, and send incoming WhatsApp rulebook request
+    const pairCode = await request(app)
+      .post("/api/whatsapp/pair-code")
+      .set("Cookie", volCookie)
+      .set("X-Event-Id", fixture.event.id)
+      .expect(201);
+    const pairRes = await request(app)
+      .post("/api/worker/pair")
+      .send({ code: pairCode.body.code })
+      .expect(200);
+    const workerToken = pairRes.body.token;
+
+    await db.query("UPDATE orca.events SET test_mode = false WHERE id = $1", [fixture.event.id]);
+
+    const inboundRes = await request(app)
+      .post("/api/worker/inbound")
+      .set("Authorization", `Bearer ${workerToken}`)
+      .send({
+        jid: "919845011122@s.whatsapp.net",
+        phone: "919845011122",
+        body: "Please send the rules pdf",
+        externalMessageId: "rb-pdf-auto-1",
+      });
+    assert.equal(inboundRes.status, 200);
+    assert.ok(inboundRes.body.categories.includes("REQUEST_RULEBOOK"));
+    assert.equal(inboundRes.body.responseStatus, "INTERESTED"); // still preserved!
+    assert.equal(inboundRes.body.rulebookAutoReplyQueued, true);
+    assert.equal(inboundRes.body.rulebookMedia.mediaType, "document");
+    assert.equal(inboundRes.body.rulebookMedia.mimeType, "application/pdf");
+    assert.equal(inboundRes.body.rulebookMedia.fileName, "TechFest_2026_Rulebook.pdf");
+
+    // 5. Worker polls /api/worker/queue (or /api/worker/poll) and receives document payload
+    const qRes = await request(app)
+      .get("/api/worker/queue")
+      .set("Authorization", `Bearer ${workerToken}`);
+    assert.equal(qRes.status, 200);
+    assert.equal(qRes.body.replies.length, 1);
+    assert.equal(qRes.body.replies[0].mediaType, "document");
+    assert.equal(qRes.body.replies[0].mimeType, "application/pdf");
+    assert.equal(qRes.body.replies[0].fileName, "TechFest_2026_Rulebook.pdf");
+    assert.ok(qRes.body.replies[0].mediaUrl);
+    assert.ok(qRes.body.replies[0].text.includes("official rulebook"));
+
+    // Activity log records both upload and Rulebook PDF Auto-Reply
+    const logRes = await request(app)
+      .get("/api/activity-log?category=All")
+      .set("Cookie", coordCookie)
+      .set("X-Event-Id", fixture.event.id);
+    assert.ok(logRes.body.activities.some((a) => a.event_type === "Rulebook PDF Uploaded"));
+    assert.ok(logRes.body.activities.some((a) => a.event_type === "Rulebook PDF Auto-Reply"));
+
+    // 6. Coordinator deletes PDF rulebook -> cleared from DB
+    const delRes = await request(app)
+      .delete(`/api/events/${fixture.event.id}/rulebook-pdf`)
+      .set("Cookie", coordCookie);
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.body.cleared, true);
+
+    const afterDel = await request(app)
+      .get(`/api/events/${fixture.event.id}/rulebook-pdf`)
+      .set("Cookie", volCookie);
+    assert.equal(afterDel.body.rulebook_pdf_url, null);
   });
 });

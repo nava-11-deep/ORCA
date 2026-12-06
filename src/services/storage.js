@@ -22,6 +22,35 @@ const ALLOWED_IMAGE_TYPES = new Map([
   ["image/gif", ".gif"],
 ]);
 
+const MAX_PDF_BYTES = 15 * 1024 * 1024; // 15 MB
+
+function detectPdfBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 5) return false;
+  const headerSlice = buffer.slice(0, 1024).toString("latin1");
+  return headerSlice.includes("%PDF-");
+}
+
+function validatePdfUpload(file) {
+  if (!file || !Buffer.isBuffer(file.buffer) || file.buffer.length === 0) {
+    throw new AppError(400, "MISSING_FILE", "Please select a PDF file to upload");
+  }
+  if (file.buffer.length > MAX_PDF_BYTES) {
+    throw new AppError(400, "FILE_TOO_LARGE", "Rulebook PDF size must be 15 MB or smaller");
+  }
+  const origName = String(file.originalname || "rulebook.pdf");
+  const isPdfMime = !file.mimetype || file.mimetype === "application/pdf" || file.mimetype === "application/x-pdf" || file.mimetype === "application/octet-stream";
+  const hasPdfExt = /\.pdf$/i.test(origName);
+  if (!isPdfMime && !hasPdfExt) {
+    throw new AppError(400, "INVALID_PDF_TYPE", "Only PDF files (.pdf) are supported");
+  }
+  if (!detectPdfBuffer(file.buffer)) {
+    throw new AppError(400, "INVALID_PDF_TYPE", "File is not a valid PDF document");
+  }
+  let safeName = sanitizeFileName(origName);
+  if (!/\.pdf$/i.test(safeName)) safeName = `${safeName}.pdf`;
+  return { mimeType: "application/pdf", safeName, ext: ".pdf" };
+}
+
 function detectImageType(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
   // JPEG: FF D8 FF
@@ -309,10 +338,156 @@ async function deleteStoredObject(attachment) {
   }
 }
 
+async function uploadRawPdfToCloudinary({ objectKey, buffer, fetchFn = global.fetch }) {
+  const { cloudName, apiKey, apiSecret, folder } = config.storage.cloudinary;
+  if (!cloudName || !apiKey || !apiSecret) {
+    throw new AppError(503, "CLOUDINARY_NOT_CONFIGURED", "Cloudinary credentials are not configured");
+  }
+  const timestamp = Math.floor(Date.now() / 1000);
+  // Keep .pdf extension in public_id for Cloudinary raw assets so delivery URL preserves .pdf
+  const publicId = /\.pdf$/i.test(objectKey) ? objectKey : `${objectKey}.pdf`;
+  const toSign = `folder=${folder}&public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
+  const signature = crypto.createHash("sha1").update(toSign, "utf8").digest("hex");
+
+  const form = new FormData();
+  const blob = new Blob([buffer], { type: "application/pdf" });
+  form.append("file", blob, path.basename(publicId));
+  form.append("api_key", apiKey);
+  form.append("timestamp", String(timestamp));
+  form.append("folder", folder);
+  form.append("public_id", publicId);
+  form.append("signature", signature);
+
+  const res = await fetchFn(`https://api.cloudinary.com/v1_1/${cloudName}/raw/upload`, {
+    method: "POST",
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.secure_url) {
+    throw new AppError(502, "STORAGE_UPLOAD_FAILED", data?.error?.message || "Cloudinary PDF upload failed");
+  }
+  return {
+    storageProvider: "cloudinary",
+    objectKey: data.public_id,
+    publicId: data.public_id,
+    storagePath: data.secure_url,
+    publicUrl: data.secure_url,
+  };
+}
+
+async function deleteRawFromCloudinary(publicId, { fetchFn = global.fetch } = {}) {
+  const { cloudName, apiKey, apiSecret } = config.storage.cloudinary;
+  if (!publicId || !cloudName || !apiKey || !apiSecret) return false;
+  const timestamp = Math.floor(Date.now() / 1000);
+  const toSign = `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
+  const signature = crypto.createHash("sha1").update(toSign, "utf8").digest("hex");
+
+  const body = new URLSearchParams({
+    public_id: publicId,
+    api_key: apiKey,
+    timestamp: String(timestamp),
+    signature,
+  });
+
+  const res = await fetchFn(`https://api.cloudinary.com/v1_1/${cloudName}/raw/destroy`, {
+    method: "POST",
+    body,
+  }).catch(() => null);
+  return Boolean(res && res.ok);
+}
+
+async function uploadRulebookPdf({ eventId, file, publicBaseUrl = "", fetchFn = global.fetch }) {
+  const { mimeType, safeName } = validatePdfUpload(file);
+  const hasCloudinary = Boolean(
+    config.storage.cloudinary.cloudName &&
+      config.storage.cloudinary.apiKey &&
+      config.storage.cloudinary.apiSecret
+  );
+  const driver = hasCloudinary ? "cloudinary" : config.storage.driver;
+
+  if (config.isProd && driver === "local" && !config.storage.allowLocalInProd) {
+    throw new AppError(
+      503,
+      "STORAGE_NOT_CONFIGURED",
+      "Cloudinary (or S3/persistent storage) must be configured in production to store event rulebook PDFs."
+    );
+  }
+
+  const baseStem = safeName.replace(/\.pdf$/i, "").slice(0, 60) || "rulebook";
+  const keyName = `${crypto.randomUUID()}_${baseStem}.pdf`;
+  const objectKey = `rulebooks/${eventId}/${keyName}`;
+
+  if (driver === "cloudinary") {
+    const uploaded = await uploadRawPdfToCloudinary({ objectKey, buffer: file.buffer, fetchFn });
+    return { ...uploaded, fileName: safeName, mimeType, sizeBytes: file.buffer.length };
+  }
+  if (driver === "s3") {
+    const uploaded = await uploadToS3(objectKey, file.buffer, mimeType);
+    return {
+      ...uploaded,
+      publicId: `s3:${objectKey}`,
+      fileName: safeName,
+      mimeType,
+      sizeBytes: file.buffer.length,
+    };
+  }
+
+  const destPath = path.join(config.storage.localDir, objectKey);
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  fs.writeFileSync(destPath, file.buffer);
+  const basePrefix = publicBaseUrl ? publicBaseUrl.replace(/\/$/, "") : "";
+  return {
+    storageProvider: "local",
+    objectKey,
+    publicId: `local:${objectKey}`,
+    storagePath: objectKey,
+    publicUrl: `${basePrefix}/api/events/${eventId}/rulebook-pdf/file`,
+    fileName: safeName,
+    mimeType,
+    sizeBytes: file.buffer.length,
+  };
+}
+
+async function deleteRulebookPdf({ publicId, fetchFn = global.fetch } = {}) {
+  if (!publicId) return;
+  if (publicId.startsWith("local:")) {
+    const key = publicId.slice("local:".length);
+    const resolved = path.resolve(config.storage.localDir, key);
+    const baseResolved = path.resolve(config.storage.localDir);
+    if (resolved.startsWith(baseResolved + path.sep) && fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+    return;
+  }
+  if (publicId.startsWith("s3:")) {
+    await deleteFromS3(publicId.slice("s3:".length));
+    return;
+  }
+  await deleteRawFromCloudinary(publicId, { fetchFn });
+}
+
+function readLocalRulebookPdf(publicId) {
+  if (!publicId || !publicId.startsWith("local:")) return null;
+  const key = publicId.slice("local:".length);
+  const resolved = path.resolve(config.storage.localDir, key);
+  const baseResolved = path.resolve(config.storage.localDir);
+  if (!resolved.startsWith(baseResolved + path.sep) || !fs.existsSync(resolved)) {
+    return null;
+  }
+  return fs.readFileSync(resolved);
+}
+
 module.exports = {
   detectImageType,
+  detectPdfBuffer,
   validateImageUpload,
+  validatePdfUpload,
   uploadCampaignImage,
+  uploadRawPdfToCloudinary,
+  deleteRawFromCloudinary,
+  uploadRulebookPdf,
+  deleteRulebookPdf,
+  readLocalRulebookPdf,
   readStoredObject,
   deleteStoredObject,
 };

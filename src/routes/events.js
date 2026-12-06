@@ -78,6 +78,7 @@ router.get("/events", requireAuth, async (req, res, next) => {
       query = `
         SELECT e.id, e.name, e.event_date, e.registration_link, e.quiet_hours_start, e.quiet_hours_end,
                e.test_mode, e.auto_reply_enabled, e.closed_at, e.created_at,
+               e.rulebook_pdf_url, e.rulebook_pdf_filename, e.rulebook_pdf_updated_at,
                COALESCE(em.role, $2::orca.user_role) AS role,
                COUNT(DISTINCT c.id) FILTER (WHERE c.personal_data_deleted_at IS NULL)::int AS contacts_count,
                COUNT(DISTINCT r.id)::int AS replied_count,
@@ -96,6 +97,7 @@ router.get("/events", requireAuth, async (req, res, next) => {
       query = `
         SELECT e.id, e.name, e.event_date, e.registration_link, e.quiet_hours_start, e.quiet_hours_end,
                e.test_mode, e.auto_reply_enabled, e.closed_at, e.created_at,
+               e.rulebook_pdf_url, e.rulebook_pdf_filename, e.rulebook_pdf_updated_at,
                em.role,
                COUNT(DISTINCT c.id) FILTER (WHERE c.personal_data_deleted_at IS NULL AND c.owner_id = $1)::int AS contacts_count,
                COUNT(DISTINCT r.id) FILTER (WHERE c.owner_id = $1)::int AS replied_count,
@@ -131,6 +133,9 @@ router.get("/events", requireAuth, async (req, res, next) => {
         test_mode: ev.test_mode,
         autoReplyEnabled: ev.auto_reply_enabled,
         auto_reply_enabled: ev.auto_reply_enabled,
+        rulebook_pdf_url: ev.rulebook_pdf_url || null,
+        rulebook_pdf_filename: ev.rulebook_pdf_filename || null,
+        rulebook_pdf_updated_at: ev.rulebook_pdf_updated_at || null,
         isClosed: ev.closed_at !== null,
         status: ev.closed_at !== null ? "Archived" : "Active",
         contactsCount: ev.contacts_count,

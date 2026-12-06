@@ -15,6 +15,7 @@ const MIGRATION_FILES = [
   path.join(__dirname, "..", "..", "08_whatsapp_delivery_receipts.sql"),
   path.join(__dirname, "..", "..", "09_rebuild_roles_allocation_statuses_media.sql"),
   path.join(__dirname, "..", "..", "10_bugfixes_review_rulebook_statuses.sql"),
+  path.join(__dirname, "..", "..", "11_rulebook_pdf_and_worker_media.sql"),
 ];
 
 /**

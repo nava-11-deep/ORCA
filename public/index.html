@@ -274,7 +274,7 @@ var S={view:"S1",loggedIn:false,auth:{mode:"login",err:"",show:false},role:"Volu
  inboxId:null,inboxTab:"All",inboxReplies:[],humanReview:[],hrBusy:false,hrDrafts:{},hrNotes:{},answered:{},answers:{},sugSent:{},
  faq:[],
  faqQ:"",faqA:"",waDevices:[],pairingCode:"",pairingExpiresAt:null,sheetsStatus:null,
- rulebook:null,rulebookTitle:"Event Rulebook",rulebookDraft:"",rulebookDirty:false,rulebookSaving:false,rulebookMsg:"",rulebookErr:"",
+ rulebook:null,rulebookTitle:"Event Rulebook",rulebookDraft:"",rulebookDirty:false,rulebookSaving:false,rulebookPdfBusy:false,rulebookMsg:"",rulebookErr:"",
  aud:null,ch:null,subj:"Join us at Tech Fest 2026",txt:"",photo:false,campAttachments:[],campUploading:false,campUploadErr:"",
  prev:0,sendI:0,checked:false,typed:"",
  alloc:{summary:null,volunteers:[],selectedVols:{},scope:"unassigned",busy:false},
@@ -2461,6 +2461,7 @@ async function openEvent(id){
  S.rulebookTitle = "Event Rulebook";
  S.rulebookDraft = "";
  S.rulebookDirty = false;
+ S.rulebookPdfBusy = false;
  S.rulebookMsg = "";
  S.rulebookErr = "";
  render();
@@ -3466,23 +3467,114 @@ function discardRulebookChanges(){
  toast("Reverted to last saved rulebook");
 }
 
+async function uploadRulebookPdfFile(file){
+ if(!file || !ACTIVE) return;
+ var isPdf = /\.pdf$/i.test(file.name || "") || file.type === "application/pdf" || file.type === "application/x-pdf";
+ if(!isPdf){
+   S.rulebookErr = "Please choose a valid .pdf file.";
+   toast("Only .pdf files are supported");
+   render();
+   return;
+ }
+ if(file.size > 15 * 1024 * 1024){
+   S.rulebookErr = "Rulebook PDF must be 15 MB or smaller.";
+   toast("PDF exceeds 15 MB limit");
+   render();
+   return;
+ }
+ if(S.rulebookPdfBusy) return;
+ S.rulebookPdfBusy = true;
+ S.rulebookMsg = "";
+ S.rulebookErr = "";
+ render();
+ try {
+   var fd = new FormData();
+   fd.append("file", file);
+   var res = await api("/events/" + ACTIVE + "/rulebook-pdf", { method: "POST", body: fd });
+   if(!S.rulebook) S.rulebook = {};
+   S.rulebook.rulebook_pdf_url = res.rulebook_pdf_url || (res.rulebookPdf && res.rulebookPdf.url) || null;
+   S.rulebook.rulebook_pdf_filename = res.rulebook_pdf_filename || (res.rulebookPdf && res.rulebookPdf.filename) || file.name;
+   S.rulebook.rulebook_pdf_updated_at = res.rulebook_pdf_updated_at || (res.rulebookPdf && res.rulebookPdf.updatedAt) || new Date().toISOString();
+   S.rulebookMsg = "Rulebook PDF “" + S.rulebook.rulebook_pdf_filename + "” uploaded and ready for WhatsApp auto-replies.";
+   toast("Rulebook PDF uploaded");
+   await refreshActiveEvent();
+ } catch(err) {
+   S.rulebookErr = err.message || "Failed to upload rulebook PDF";
+   toast(S.rulebookErr);
+ } finally {
+   S.rulebookPdfBusy = false;
+   render();
+ }
+}
+
+async function deleteRulebookPdfFile(){
+ if(!ACTIVE || S.rulebookPdfBusy) return;
+ S.rulebookPdfBusy = true;
+ S.rulebookMsg = "";
+ S.rulebookErr = "";
+ render();
+ try {
+   await api("/events/" + ACTIVE + "/rulebook-pdf", { method: "DELETE" });
+   if(S.rulebook){
+     S.rulebook.rulebook_pdf_url = null;
+     S.rulebook.rulebook_pdf_filename = null;
+     S.rulebook.rulebook_pdf_updated_at = null;
+   }
+   S.rulebookMsg = "Rulebook PDF removed.";
+   toast("Rulebook PDF deleted");
+   await refreshActiveEvent();
+ } catch(err) {
+   S.rulebookErr = err.message || "Failed to delete rulebook PDF";
+   toast(S.rulebookErr);
+ } finally {
+   S.rulebookPdfBusy = false;
+   render();
+ }
+}
+
 function S_RULEBOOK(){
  var coord = isC();
  var rb = S.rulebook || { title: S.rulebookTitle || "Event Rulebook", version: 1, updatedAt: null, updatedByName: null };
  var updatedStr = rb.updatedAt ? new Date(rb.updatedAt).toLocaleString() : "Not customized yet";
+ var pdfUrl = rb.rulebook_pdf_url || null;
+ var pdfName = rb.rulebook_pdf_filename || "Rulebook.pdf";
+ var pdfUpdatedStr = rb.rulebook_pdf_updated_at ? new Date(rb.rulebook_pdf_updated_at).toLocaleString() : "";
  var dis = (!coord || S.rulebookSaving) ? " disabled" : "";
+ var pdfDis = (!coord || S.rulebookPdfBusy) ? " disabled" : "";
  return '<div class="row" style="justify-content:space-between;margin:0 0 8px"><h1 style="margin:0">Event Rulebook</h1><button class="b" onclick="S.rulebookDirty=false;loadCurrentScreenData(\'S_RULEBOOK\')">Reload saved</button></div>' +
-   how("Define official event rules, timings, eligibility, and AI instructions. Saved rulebooks persist in PostgreSQL and are immediately injected into the AI classifier for every incoming WhatsApp message.") +
+   how("Upload the official event Rulebook PDF (sent automatically over WhatsApp whenever a contact asks for the rulebook) and edit the text rulebook used by the AI classifier.") +
    '<div class="grid" style="margin-bottom:16px">' +
-     stat("Version", "v" + Number(rb.version || 1), S.rulebookDirty ? "unsaved edits in editor" : "persisted in PostgreSQL") +
+     stat("Text Version", "v" + Number(rb.version || 1), S.rulebookDirty ? "unsaved edits in editor" : "persisted in PostgreSQL") +
+     stat("PDF Attachment", pdfUrl ? "Uploaded" : "None", pdfUrl ? esc(pdfName) : "Upload a .pdf below") +
      stat("Last updated", rb.updatedByName ? esc(rb.updatedByName) : "Default", esc(updatedStr)) +
    '</div>' +
    (S.rulebookMsg ? '<div class="box tint g" style="box-shadow:none;margin-bottom:12px"><b>Saved:</b> ' + esc(S.rulebookMsg) + '</div>' : '') +
    (S.rulebookErr ? '<div class="err" style="margin-bottom:12px">' + esc(S.rulebookErr) + '</div>' : '') +
+   '<div class="box" style="margin-bottom:16px">' +
+     '<div class="row" style="justify-content:space-between;margin-bottom:8px"><div class="h2" style="margin:0">Official Rulebook PDF (WhatsApp Auto-Reply)</div>' + (pdfUrl ? '<span class="chip g">Active PDF</span>' : '<span class="chip a">No PDF uploaded</span>') + '</div>' +
+     (pdfUrl
+       ? '<div class="box tint" style="box-shadow:none;margin-bottom:10px">' +
+           '<div class="row" style="justify-content:space-between;margin:0">' +
+             '<div><b>' + esc(pdfName) + '</b>' + (pdfUpdatedStr ? '<div class="small">Updated ' + esc(pdfUpdatedStr) + '</div>' : '') + '</div>' +
+             '<a class="b" href="' + esc(pdfUrl) + '" target="_blank" rel="noopener noreferrer" style="text-decoration:none">Open / View PDF</a>' +
+           '</div>' +
+         '</div>'
+       : '<p class="small">No rulebook PDF is uploaded yet. Until a PDF is uploaded, incoming requests for the rulebook will be routed to Human Review.</p>') +
+     (coord
+       ? '<div class="row" style="margin-top:8px;justify-content:space-between">' +
+           '<label class="p" style="cursor:' + (S.rulebookPdfBusy ? 'wait' : 'pointer') + ';display:inline-flex;align-items:center">' +
+             (S.rulebookPdfBusy ? 'Uploading…' : (pdfUrl ? 'Replace PDF (.pdf)' : 'Upload Rulebook PDF (.pdf)')) +
+             '<input type="file" accept=".pdf,application/pdf" style="display:none"' + pdfDis + ' onchange="if(this.files&&this.files[0])uploadRulebookPdfFile(this.files[0]);this.value=\'\';">' +
+           '</label>' +
+           (pdfUrl ? '<button class="d"' + pdfDis + ' onclick="deleteRulebookPdfFile()">Delete PDF</button>' : '') +
+         '</div>' +
+         '<div class="small" style="margin-top:6px">Accepted format: <b>.pdf</b> (max 15 MB). Stored in Cloudinary / object storage and auto-sent when participants ask for the rulebook.</div>'
+       : '<span class="chip">Only coordinators & heads can upload or remove the rulebook PDF</span>') +
+   '</div>' +
    '<div class="box">' +
-     '<div class="row" style="justify-content:space-between;margin-bottom:8px"><div class="h2" style="margin:0">Rulebook Editor</div>' + (coord ? '' : '<span class="chip">Read-only · Coordinators & Heads edit</span>') + '</div>' +
+     '<div class="row" style="justify-content:space-between;margin-bottom:8px"><div class="h2" style="margin:0">Text Rulebook & AI Knowledge Base</div>' + (coord ? '' : '<span class="chip">Read-only · Coordinators & Heads edit</span>') + '</div>' +
      '<label class="fl">Rulebook title<input id="rb_title" value="' + esc(S.rulebookTitle || "Event Rulebook") + '"' + (coord ? '' : ' disabled') + ' oninput="S.rulebookTitle=this.value;S.rulebookDirty=true;S.rulebookMsg=\'\';S.rulebookErr=\'\';"></label>' +
-     '<label class="fl" style="margin-top:12px">Rulebook rules & AI knowledge base<textarea id="rb_content" style="min-height:280px;font-family:inherit;line-height:1.5" placeholder="Write official rules, schedule, fees, eligibility, prizes, and instructions for the AI assistant…"' + (coord ? '' : ' disabled') + ' oninput="S.rulebookDraft=this.value;S.rulebookDirty=true;S.rulebookMsg=\'\';S.rulebookErr=\'\';">' + esc(S.rulebookDraft || "") + '</textarea></label>' +
+     '<label class="fl" style="margin-top:12px">Rulebook rules & AI knowledge base<textarea id="rb_content" style="min-height:260px;font-family:inherit;line-height:1.5" placeholder="Write official rules, schedule, fees, eligibility, prizes, and instructions for the AI assistant…"' + (coord ? '' : ' disabled') + ' oninput="S.rulebookDraft=this.value;S.rulebookDirty=true;S.rulebookMsg=\'\';S.rulebookErr=\'\';">' + esc(S.rulebookDraft || "") + '</textarea></label>' +
      (coord
        ? '<div class="row" style="margin-top:14px;justify-content:space-between">' +
            '<div class="row" style="margin:0;gap:8px">' +

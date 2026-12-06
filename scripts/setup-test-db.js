@@ -18,6 +18,7 @@ const SCHEMA_FILES = [
   "08_whatsapp_delivery_receipts.sql",
   "09_rebuild_roles_allocation_statuses_media.sql",
   "10_bugfixes_review_rulebook_statuses.sql",
+  "11_rulebook_pdf_and_worker_media.sql",
 ];
 
 async function setupTestDb() {

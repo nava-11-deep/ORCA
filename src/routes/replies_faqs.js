@@ -25,12 +25,36 @@ const upload = multer({
   limits: { fileSize: 10 * 1024 * 1024 },
 });
 
+const pdfUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
+
 const config = require("../config");
 const db = require("../db");
 const { AppError } = require("../middleware/errors");
 const { validate } = require("../middleware/validate");
 const { requireAuth, requireEvent, requireRole } = require("../middleware/auth");
 const aiBot = require("../services/aiWhatsappBot");
+const storage = require("../services/storage");
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function ensureEventHeaderFromParam(req, _res, next) {
+  if (req.params.eventId) {
+    if (!UUID_REGEX.test(req.params.eventId)) {
+      return next(new AppError(400, "INVALID_EVENT_ID", "Event ID must be a valid UUID"));
+    }
+    const hdr = req.get("X-Event-Id");
+    if (hdr && hdr !== req.params.eventId) {
+      return next(new AppError(400, "EVENT_MISMATCH", "URL eventId does not match X-Event-Id header"));
+    }
+    if (!hdr) {
+      req.headers["x-event-id"] = req.params.eventId;
+    }
+  }
+  next();
+}
 
 const PARTICIPANT_STATUSES = [
   "NOT_CONTACTED",
@@ -1144,7 +1168,8 @@ async function getRulebookHandler(req, res, next) {
   try {
     const r = await db.query(
       `SELECT e.id, e.name, e.rulebook_title, e.rulebook_content, e.rulebook_version,
-              e.rulebook_updated_at, e.rulebook_updated_by, u.name AS updated_by_name
+              e.rulebook_updated_at, e.rulebook_updated_by, u.name AS updated_by_name,
+              e.rulebook_pdf_url, e.rulebook_pdf_public_id, e.rulebook_pdf_filename, e.rulebook_pdf_updated_at
        FROM orca.events e
        LEFT JOIN orca.users u ON u.id = e.rulebook_updated_by
        WHERE e.id = $1`,
@@ -1166,8 +1191,203 @@ async function getRulebookHandler(req, res, next) {
         updatedAt: row.rulebook_updated_at,
         updatedBy: row.rulebook_updated_by,
         updatedByName: row.updated_by_name || null,
+        rulebook_pdf_url: row.rulebook_pdf_url || null,
+        rulebook_pdf_filename: row.rulebook_pdf_filename || null,
+        rulebook_pdf_updated_at: row.rulebook_pdf_updated_at || null,
       },
     });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getRulebookPdfHandler(req, res, next) {
+  try {
+    const r = await db.query(
+      `SELECT id, name, rulebook_pdf_url, rulebook_pdf_filename, rulebook_pdf_updated_at
+       FROM orca.events WHERE id = $1`,
+      [req.event.id]
+    );
+    if (!r.rows.length) {
+      throw new AppError(404, "EVENT_NOT_FOUND", "Event not found");
+    }
+    const row = r.rows[0];
+    return res.status(200).json({
+      eventId: row.id,
+      eventName: row.name,
+      rulebook_pdf_url: row.rulebook_pdf_url || null,
+      rulebook_pdf_filename: row.rulebook_pdf_filename || null,
+      rulebook_pdf_updated_at: row.rulebook_pdf_updated_at || null,
+      rulebookPdf: row.rulebook_pdf_url
+        ? {
+            url: row.rulebook_pdf_url,
+            filename: row.rulebook_pdf_filename || "Rulebook.pdf",
+            updatedAt: row.rulebook_pdf_updated_at,
+          }
+        : null,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function uploadRulebookPdfHandler(req, res, next) {
+  try {
+    if (!req.file) {
+      throw new AppError(400, "MISSING_FILE", "Please attach a PDF file (.pdf)");
+    }
+
+    const evRes = await db.query(
+      "SELECT id, name, rulebook_pdf_public_id, rulebook_pdf_filename FROM orca.events WHERE id = $1",
+      [req.event.id]
+    );
+    if (!evRes.rows.length) {
+      throw new AppError(404, "EVENT_NOT_FOUND", "Event not found");
+    }
+    const cur = evRes.rows[0];
+    const baseUrl = config.publicBaseUrl || (req.get("host") ? `${req.protocol}://${req.get("host")}` : "");
+
+    const uploaded = await storage.uploadRulebookPdf({
+      eventId: req.event.id,
+      file: req.file,
+      publicBaseUrl: baseUrl,
+    });
+
+    if (cur.rulebook_pdf_public_id && cur.rulebook_pdf_public_id !== uploaded.publicId) {
+      await storage.deleteRulebookPdf({ publicId: cur.rulebook_pdf_public_id });
+    }
+
+    const actorRole = String(req.event.role || req.user.role || "coordinator").toUpperCase();
+    const isReplacing = Boolean(cur.rulebook_pdf_public_id || cur.rulebook_pdf_filename);
+
+    const saved = await db.withTransaction(async (client) => {
+      const upd = await client.query(
+        `UPDATE orca.events
+         SET rulebook_pdf_url = $1,
+             rulebook_pdf_public_id = $2,
+             rulebook_pdf_filename = $3,
+             rulebook_pdf_updated_at = now(),
+             updated_at = now()
+         WHERE id = $4
+         RETURNING id, name, rulebook_pdf_url, rulebook_pdf_public_id, rulebook_pdf_filename, rulebook_pdf_updated_at`,
+        [uploaded.publicUrl, uploaded.publicId, uploaded.fileName, req.event.id]
+      );
+
+      await client.query(
+        `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, event_type, detail)
+         VALUES ($1, $2, $3, 'rulebook', $4, $5)`,
+        [
+          req.event.id,
+          req.user.id,
+          `${req.user.name} (${actorRole})`,
+          isReplacing ? "Rulebook PDF Replaced" : "Rulebook PDF Uploaded",
+          `${isReplacing ? "Replaced" : "Uploaded"} rulebook PDF “${uploaded.fileName}” for ${cur.name}`,
+        ]
+      );
+
+      return upd.rows[0];
+    });
+
+    return res.status(200).json({
+      ok: true,
+      rulebook_pdf_url: saved.rulebook_pdf_url,
+      rulebook_pdf_public_id: saved.rulebook_pdf_public_id,
+      rulebook_pdf_filename: saved.rulebook_pdf_filename,
+      rulebook_pdf_updated_at: saved.rulebook_pdf_updated_at,
+      rulebookPdf: {
+        url: saved.rulebook_pdf_url,
+        publicId: saved.rulebook_pdf_public_id,
+        filename: saved.rulebook_pdf_filename,
+        updatedAt: saved.rulebook_pdf_updated_at,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function deleteRulebookPdfHandler(req, res, next) {
+  try {
+    const evRes = await db.query(
+      "SELECT id, name, rulebook_pdf_public_id, rulebook_pdf_filename FROM orca.events WHERE id = $1",
+      [req.event.id]
+    );
+    if (!evRes.rows.length) {
+      throw new AppError(404, "EVENT_NOT_FOUND", "Event not found");
+    }
+    const cur = evRes.rows[0];
+
+    if (cur.rulebook_pdf_public_id) {
+      await storage.deleteRulebookPdf({ publicId: cur.rulebook_pdf_public_id });
+    }
+
+    const actorRole = String(req.event.role || req.user.role || "coordinator").toUpperCase();
+
+    await db.withTransaction(async (client) => {
+      await client.query(
+        `UPDATE orca.events
+         SET rulebook_pdf_url = NULL,
+             rulebook_pdf_public_id = NULL,
+             rulebook_pdf_filename = NULL,
+             rulebook_pdf_updated_at = NULL,
+             updated_at = now()
+         WHERE id = $1`,
+        [req.event.id]
+      );
+
+      if (cur.rulebook_pdf_filename || cur.rulebook_pdf_public_id) {
+        await client.query(
+          `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, event_type, detail)
+           VALUES ($1, $2, $3, 'rulebook', 'Rulebook PDF Deleted', $4)`,
+          [
+            req.event.id,
+            req.user.id,
+            `${req.user.name} (${actorRole})`,
+            `Deleted rulebook PDF “${cur.rulebook_pdf_filename || "Rulebook.pdf"}” for ${cur.name}`,
+          ]
+        );
+      }
+    });
+
+    return res.status(200).json({
+      ok: true,
+      cleared: true,
+      rulebook_pdf_url: null,
+      rulebook_pdf_filename: null,
+      rulebook_pdf_updated_at: null,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function serveLocalRulebookPdfHandler(req, res, next) {
+  try {
+    const r = await db.query(
+      "SELECT rulebook_pdf_public_id, rulebook_pdf_filename, rulebook_pdf_url FROM orca.events WHERE id = $1",
+      [req.event.id]
+    );
+    if (!r.rows.length) {
+      throw new AppError(404, "EVENT_NOT_FOUND", "Event not found");
+    }
+    const row = r.rows[0];
+    if (!row.rulebook_pdf_public_id) {
+      throw new AppError(404, "RULEBOOK_PDF_NOT_FOUND", "No rulebook PDF uploaded for this event");
+    }
+    if (row.rulebook_pdf_public_id.startsWith("local:")) {
+      const buf = storage.readLocalRulebookPdf(row.rulebook_pdf_public_id);
+      if (!buf) throw new AppError(404, "RULEBOOK_PDF_NOT_FOUND", "Rulebook PDF binary not found");
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader(
+        "Content-Disposition",
+        `inline; filename="${(row.rulebook_pdf_filename || "Rulebook.pdf").replace(/"/g, "")}"`
+      );
+      return res.status(200).send(buf);
+    }
+    if (row.rulebook_pdf_url) {
+      return res.redirect(302, row.rulebook_pdf_url);
+    }
+    throw new AppError(404, "RULEBOOK_PDF_NOT_FOUND", "Rulebook PDF not available");
   } catch (err) {
     next(err);
   }
@@ -1241,5 +1461,42 @@ router.put("/rulebook", requireAuth, requireEvent, requireRole("coordinator"), v
 router.post("/rulebook", requireAuth, requireEvent, requireRole("coordinator"), validate({ body: rulebookBodySchema }), saveRulebookHandler);
 router.put("/events/rulebook", requireAuth, requireEvent, requireRole("coordinator"), validate({ body: rulebookBodySchema }), saveRulebookHandler);
 router.post("/events/rulebook", requireAuth, requireEvent, requireRole("coordinator"), validate({ body: rulebookBodySchema }), saveRulebookHandler);
+
+// Rulebook PDF endpoints (both /events/:eventId/rulebook-pdf and /rulebook/pdf supported)
+router.get("/events/:eventId/rulebook-pdf", requireAuth, ensureEventHeaderFromParam, requireEvent, getRulebookPdfHandler);
+router.get("/rulebook/pdf", requireAuth, requireEvent, getRulebookPdfHandler);
+router.get("/events/:eventId/rulebook-pdf/file", requireAuth, ensureEventHeaderFromParam, requireEvent, serveLocalRulebookPdfHandler);
+router.post(
+  "/events/:eventId/rulebook-pdf",
+  requireAuth,
+  ensureEventHeaderFromParam,
+  requireEvent,
+  requireRole("coordinator"),
+  pdfUpload.single("file"),
+  uploadRulebookPdfHandler
+);
+router.post(
+  "/rulebook/pdf",
+  requireAuth,
+  requireEvent,
+  requireRole("coordinator"),
+  pdfUpload.single("file"),
+  uploadRulebookPdfHandler
+);
+router.delete(
+  "/events/:eventId/rulebook-pdf",
+  requireAuth,
+  ensureEventHeaderFromParam,
+  requireEvent,
+  requireRole("coordinator"),
+  deleteRulebookPdfHandler
+);
+router.delete(
+  "/rulebook/pdf",
+  requireAuth,
+  requireEvent,
+  requireRole("coordinator"),
+  deleteRulebookPdfHandler
+);
 
 module.exports = router;

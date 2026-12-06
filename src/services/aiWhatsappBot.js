@@ -20,10 +20,18 @@ const MODEL_CATEGORIES = [
   "NOT_INTERESTED",
   "UNDECIDED",
   "ANSWER_FAQ",
+  "REQUEST_RULEBOOK",
   "GREETINGS",
   "EXTRA_INFO_NEEDED",
   "HUMAN_REVIEW",
 ];
+
+function isRulebookRequest(messageText) {
+  const lower = String(messageText || "").toLowerCase();
+  return /\b(rule\s*book|rulebook|rules\s*pdf|guidelines?\s*pdf|brochure\s*pdf|send\s+(?:me\s+)?(?:the\s+)?rules|share\s+(?:the\s+)?rules|get\s+(?:the\s+)?rules|problem\s*statement\s*pdf|rules\s+document)\b/i.test(
+    lower
+  );
+}
 
 const MESSAGE_CATEGORIES = [...MODEL_CATEGORIES, "API_FAILURE", "NO_REPLY"];
 const CONTACT_CATEGORY_VALUES = ["INTERESTED", "NOT_INTERESTED", "NO_REPLY", "UNDECIDED"];
@@ -124,6 +132,21 @@ function deriveConfidenceFloat(confidence) {
  */
 function mapCategoriesToOrcaIntent(categories, existingIntent = null) {
   const list = Array.isArray(categories) ? categories : [];
+  // Do NOT downgrade firm INTERESTED/NOT_INTERESTED on a pure rulebook request
+  if (
+    list.includes("REQUEST_RULEBOOK") &&
+    !list.includes("UNDECIDED") &&
+    !list.includes("PENDING") &&
+    !list.includes("EXTRA_INFO_NEEDED") &&
+    !list.includes("HUMAN_REVIEW")
+  ) {
+    if (list.includes("NOT_INTERESTED")) return "declined";
+    if (list.includes("INTERESTED")) return "interested";
+    if (existingIntent === "interested" || existingIntent === "declined") {
+      return existingIntent;
+    }
+    return "question";
+  }
   if (list.includes("UNDECIDED") || list.includes("PENDING") || list.includes("HUMAN_REVIEW")) {
     return "undecided";
   }
@@ -148,6 +171,20 @@ function mapCategoriesToOrcaIntent(categories, existingIntent = null) {
  */
 function mapCategoriesToContactCategory(categories, existingCategory = "") {
   const list = Array.isArray(categories) ? categories : [];
+  if (
+    list.includes("REQUEST_RULEBOOK") &&
+    !list.includes("UNDECIDED") &&
+    !list.includes("PENDING") &&
+    !list.includes("EXTRA_INFO_NEEDED") &&
+    !list.includes("HUMAN_REVIEW")
+  ) {
+    if (list.includes("NOT_INTERESTED")) return "NOT_INTERESTED";
+    if (list.includes("INTERESTED")) return "INTERESTED";
+    if (["INTERESTED", "NOT_INTERESTED"].includes(existingCategory)) {
+      return existingCategory;
+    }
+    return "UNDECIDED";
+  }
   if (list.includes("UNDECIDED") || list.includes("PENDING") || list.includes("HUMAN_REVIEW")) {
     return "UNDECIDED";
   }
@@ -360,27 +397,34 @@ async function classifyTranscript(transcript, eventConfig, options = {}) {
         return { ...humanReview, confidence: confNormalized };
       }
 
+      const askedForRulebook =
+        categories.includes("REQUEST_RULEBOOK") || parsed.attachment === "rules";
+
       const result = {
-        categories,
+        categories: askedForRulebook && !categories.includes("REQUEST_RULEBOOK")
+          ? [...categories, "REQUEST_RULEBOOK"]
+          : categories,
         confidence: confNormalized,
         auto_reply:
-          categories.includes("ANSWER_FAQ") && typeof parsed.auto_reply === "string"
+          (categories.includes("ANSWER_FAQ") || askedForRulebook) &&
+          typeof parsed.auto_reply === "string"
             ? parsed.auto_reply.trim()
             : "",
         attachment:
-          categories.includes("ANSWER_FAQ") &&
-          parsed.attachment === "rules" &&
-          eventConfig.rulesFile &&
-          fs.existsSync(eventConfig.rulesFile)
+          askedForRulebook ||
+          (categories.includes("ANSWER_FAQ") &&
+            parsed.attachment === "rules" &&
+            eventConfig.rulesFile &&
+            fs.existsSync(eventConfig.rulesFile))
             ? "rules"
             : "",
       };
 
-      if (categories.includes("ANSWER_FAQ") && !result.auto_reply && !result.attachment) {
+      if (categories.includes("ANSWER_FAQ") && !result.auto_reply && !result.attachment && !askedForRulebook) {
         return { ...humanReview, confidence: confNormalized };
       }
 
-      if (!categories.includes("ANSWER_FAQ")) {
+      if (!categories.includes("ANSWER_FAQ") && !askedForRulebook) {
         result.auto_reply = "";
         result.attachment = "";
       }
@@ -454,7 +498,9 @@ async function recordIncomingAndClassify({
 
   // Resolve event info, saved rulebook & approved FAQs
   const evRes = await dbPool.query(
-    `SELECT id, name, auto_reply_enabled, test_mode, rulebook_content, rulebook_title FROM orca.events WHERE id = $1`,
+    `SELECT id, name, auto_reply_enabled, test_mode, rulebook_content, rulebook_title,
+            rulebook_pdf_url, rulebook_pdf_filename
+     FROM orca.events WHERE id = $1`,
     [eventId]
   );
   if (!evRes.rows.length) {
@@ -553,7 +599,8 @@ async function recordIncomingAndClassify({
   }
   const replyId = insertReplyRes.rows[0].id;
 
-const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
+  const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
+  const keywordRulebook = !isStop && isRulebookRequest(cleanBody);
   let classification;
   if (isStop) {
     classification = {
@@ -563,12 +610,19 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
       attachment: "",
     };
   } else if (skipGemini) {
-    classification = {
-      categories: ["UNDECIDED"],
-      confidence: 0.5,
-      auto_reply: "",
-      attachment: "",
-    };
+    classification = keywordRulebook
+      ? {
+          categories: ["REQUEST_RULEBOOK"],
+          confidence: 0.95,
+          auto_reply: "",
+          attachment: "rules",
+        }
+      : {
+          categories: ["UNDECIDED"],
+          confidence: 0.5,
+          auto_reply: "",
+          attachment: "",
+        };
   } else {
     // Load context history (up to MAX_CONTEXT_MESSAGES)
     const histRes = await dbPool.query(
@@ -599,13 +653,38 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
     classification = await classifyTranscript(transcript, eventConfig, geminiOptions);
   }
 
-  const categories = classification.categories || ["HUMAN_REVIEW"];
+  let categories = [...(classification.categories || ["HUMAN_REVIEW"])];
+  if (keywordRulebook) {
+    categories = categories.filter((c) => c !== "API_FAILURE" && c !== "HUMAN_REVIEW");
+    if (!categories.includes("REQUEST_RULEBOOK")) {
+      categories.push("REQUEST_RULEBOOK");
+    }
+    if (!classification.confidence || classification.confidence < 0.75) {
+      classification.confidence = 0.95;
+    }
+  }
+  const hasRulebookRequest =
+    !isStop &&
+    (categories.includes("REQUEST_RULEBOOK") || classification.attachment === "rules");
+  const rulebookPdfUrl = eventRow.rulebook_pdf_url || null;
+  const rulebookPdfFilename = eventRow.rulebook_pdf_filename || "Rulebook.pdf";
+  const missingRulebookFallback = hasRulebookRequest && !rulebookPdfUrl;
+
+  if (missingRulebookFallback && !categories.includes("HUMAN_REVIEW")) {
+    categories.push("HUMAN_REVIEW");
+  }
+
+  // When simply requesting rulebook (even if PDF missing), do NOT downgrade existing firm INTERESTED/NOT_INTERESTED status
+  const statusMappingCats = hasRulebookRequest
+    ? categories.filter((c) => c !== "HUMAN_REVIEW")
+    : categories;
+
   const orcaIntent = isStop
     ? "opted_out"
-    : mapCategoriesToOrcaIntent(categories, contact.intent);
+    : mapCategoriesToOrcaIntent(statusMappingCats, contact.intent);
   const newContactCategory = isStop
     ? "NOT_INTERESTED"
-    : mapCategoriesToContactCategory(categories, contact.contact_category);
+    : mapCategoriesToContactCategory(statusMappingCats, contact.contact_category);
   const nextResponseStatus =
     isStop || orcaIntent === "declined"
       ? "NOT_INTERESTED"
@@ -615,35 +694,51 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
   const prevResponseStatus = contact.response_status || "NOT_CONTACTED";
   const needsHumanReview =
     !isStop &&
-    (categories.some((c) =>
-      ["HUMAN_REVIEW", "API_FAILURE", "UNDECIDED", "EXTRA_INFO_NEEDED"].includes(c)
-    ) ||
+    (missingRulebookFallback ||
+      categories.some((c) =>
+        ["HUMAN_REVIEW", "API_FAILURE", "UNDECIDED", "EXTRA_INFO_NEEDED"].includes(c)
+      ) ||
       orcaIntent === "undecided");
   const reviewStatus = needsHumanReview ? "pending" : "resolved";
   const confInt = deriveConfidenceInt(classification.confidence);
-  const autoReplyText = buildAutoReplyText({
-    categories,
-    classification,
-    incomingText: cleanBody,
-    eventAutoReply: eventRow.auto_reply_enabled && !eventRow.test_mode,
-  });
+
+  const shouldQueueRulebookPdf = hasRulebookRequest && Boolean(rulebookPdfUrl) && !contact.is_opted_out;
+  const rulebookCaption = shouldQueueRulebookPdf
+    ? [classification.auto_reply, `Here is the official rulebook for ${eventRow.name}.`]
+        .filter(Boolean)
+        .join("\n\n")
+    : "";
+
+  const autoReplyText = shouldQueueRulebookPdf
+    ? ""
+    : buildAutoReplyText({
+        categories,
+        classification,
+        incomingText: cleanBody,
+        eventAutoReply: eventRow.auto_reply_enabled && !eventRow.test_mode,
+      });
+
+  const draftNote = missingRulebookFallback
+    ? "Contact requested rulebook, but no rulebook PDF is uploaded for this event"
+    : classification.auto_reply || rulebookCaption || autoReplyText || null;
 
   await dbPool.withTransaction(async (client) => {
     await client.query(
       `INSERT INTO orca.reply_classifications
-         (reply_id, intent, confidence, source, model_version, latest_reply, category, draft_reply, reply_sent, volunteer_id, review_status)
-       VALUES ($1, $2, $3, 'orca', $4, $5, $6, $7, $8, $9, $10)`,
+         (reply_id, intent, confidence, source, model_version, latest_reply, category, draft_reply, reply_sent, volunteer_id, review_status, resolution_note)
+       VALUES ($1, $2, $3, 'orca', $4, $5, $6, $7, $8, $9, $10, $11)`,
       [
         replyId,
         orcaIntent,
         confInt,
-        isStop ? "rule_stop" : skipGemini ? "fallback_stub" : config.gemini.model,
+        isStop ? "rule_stop" : keywordRulebook && skipGemini ? "rulebook_keyword" : skipGemini ? "fallback_stub" : config.gemini.model,
         cleanBody,
         categories.join(", "),
-        classification.auto_reply || autoReplyText || null,
-        Boolean(autoReplyText) && !deferAutoReply,
+        draftNote,
+        shouldQueueRulebookPdf || (Boolean(autoReplyText) && !deferAutoReply),
         volunteerId || contact.owner_id,
         reviewStatus,
+        missingRulebookFallback ? "Contact requested rulebook, but no rulebook PDF is uploaded for this event" : null,
       ]
     );
 
@@ -652,7 +747,14 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
       [contact.id, newContactCategory]
     );
 
-    if (autoReplyText && !deferAutoReply) {
+    if (shouldQueueRulebookPdf) {
+      await client.query(
+        `INSERT INTO orca.reply_answers
+           (reply_id, answered_by, faq_id, body, was_auto, status, sent_at, media_type, media_url, mime_type, file_name)
+         VALUES ($1, NULL, NULL, $2, true, 'queued', NULL, 'document', $3, 'application/pdf', $4)`,
+        [replyId, rulebookCaption, rulebookPdfUrl, rulebookPdfFilename]
+      );
+    } else if (autoReplyText && !deferAutoReply) {
       await client.query(
         `INSERT INTO orca.reply_answers (reply_id, answered_by, faq_id, body, was_auto, sent_at)
          VALUES ($1, NULL, NULL, $2, true, now())`,
@@ -667,19 +769,30 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
         : ` · Status: ${nextResponseStatus}`;
     const eventType = isStop
       ? "Contact Opted Out"
+      : shouldQueueRulebookPdf
+      ? "Rulebook PDF Auto-Reply"
+      : missingRulebookFallback
+      ? "Human Review Flagged"
       : categories.includes("HUMAN_REVIEW")
       ? "Human Review Flagged"
       : "Inbound Reply";
 
+    const extraNote = missingRulebookFallback
+      ? " · Contact requested rulebook, but no rulebook PDF is uploaded for this event"
+      : shouldQueueRulebookPdf
+      ? ` · Queued PDF “${rulebookPdfFilename}”`
+      : "";
+
     await client.query(
       `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, event_type, detail)
-       VALUES ($1, $2, $3, 'AI Classifier', 'reply', $4, $5)`,
+       VALUES ($1, $2, $3, 'AI Classifier', $4, $5, $6)`,
       [
         eventId,
         contact.id,
         volunteerId || contact.owner_id,
+        shouldQueueRulebookPdf ? "reply_sent" : "reply",
         eventType,
-        `${contact.name}${contact.phone ? ` (${contact.phone})` : ""}: “${snippet}” · ${categories.join(", ")} (${confInt}% confidence)${statusShift}`,
+        `${contact.name}${contact.phone ? ` (${contact.phone})` : ""}: “${snippet}” · ${categories.join(", ")} (${confInt}% confidence)${statusShift}${extraNote}`,
       ]
     );
   });
@@ -695,9 +808,19 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
     reviewStatus,
     contactCategory: isStop ? "NOT_INTERESTED" : newContactCategory,
     confidence: confInt,
-    draftReply: classification.auto_reply || autoReplyText || "",
+    draftReply: draftNote || "",
     autoReplyText,
-    attachment: classification.attachment || "",
+    attachment: hasRulebookRequest && rulebookPdfUrl ? "rules" : classification.attachment || "",
+    rulebookAutoReplyQueued: shouldQueueRulebookPdf,
+    rulebookMedia: shouldQueueRulebookPdf
+      ? {
+          mediaType: "document",
+          mediaUrl: rulebookPdfUrl,
+          mimeType: "application/pdf",
+          fileName: rulebookPdfFilename,
+          caption: rulebookCaption,
+        }
+      : null,
   };
 }
 
@@ -1155,6 +1278,7 @@ module.exports = {
   deriveConfidenceFloat,
   mapCategoriesToOrcaIntent,
   mapCategoriesToContactCategory,
+  isRulebookRequest,
   loadEventPromptConfig,
   classifyTranscript,
   buildAutoReplyText,

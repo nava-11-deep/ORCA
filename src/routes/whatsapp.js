@@ -220,8 +220,8 @@ router.post("/worker/heartbeat", requireWorker, validate({ body: heartbeatSchema
   } catch (err) { next(err); }
 });
 
-// Atomically claim a small batch for this member's assigned contacts (including campaign image metadata).
-router.get("/worker/queue", requireWorker, async (req, res, next) => {
+// Atomically claim a small batch for this member's assigned contacts (including campaign image & rulebook PDF metadata).
+async function workerQueueHandler(req, res, next) {
   try {
     if (req.worker.test_mode) return res.json({ messages: [], blockedReason: "test_mode_enabled" });
     const queued = await db.withTransaction(async (client) => {
@@ -315,7 +315,8 @@ router.get("/worker/queue", requireWorker, async (req, res, next) => {
       if (claimedReplies.rows.length) {
         const ids = claimedReplies.rows.map((r) => r.id);
         const replyData = await client.query(
-          `SELECT ra.id AS answer_id, ra.body, c.name AS contact_name, c.phone
+          `SELECT ra.id AS answer_id, ra.body, ra.media_type, ra.media_url, ra.mime_type, ra.file_name,
+                  ir.event_id, c.name AS contact_name, c.phone
            FROM orca.reply_answers ra
            JOIN orca.inbound_replies ir ON ir.id = ra.reply_id
            JOIN orca.contacts c ON c.id = ir.contact_id
@@ -323,17 +324,65 @@ router.get("/worker/queue", requireWorker, async (req, res, next) => {
            ORDER BY ir.received_at`,
           [ids]
         );
-        replies = replyData.rows.map((r) => ({
-          answerId: r.answer_id,
-          jid: toWhatsAppJid(r.phone),
-          contactName: r.contact_name,
-          text: r.body,
-        }));
+        const baseUrl = config.publicBaseUrl || (req.get("host") ? `${req.protocol}://${req.get("host")}` : "");
+        replies = replyData.rows.map((r) => {
+          let resolvedMediaUrl = r.media_url || null;
+          if (resolvedMediaUrl && resolvedMediaUrl.startsWith("/api/events/") && resolvedMediaUrl.endsWith("/rulebook-pdf/file")) {
+            resolvedMediaUrl = `${baseUrl}/api/worker/rulebook-pdf/${r.event_id}`;
+          }
+          return {
+            answerId: r.answer_id,
+            jid: toWhatsAppJid(r.phone),
+            contactName: r.contact_name,
+            text: r.body,
+            ...(r.media_type
+              ? {
+                  mediaType: r.media_type,
+                  mediaUrl: resolvedMediaUrl,
+                  mimeType: r.mime_type || "application/pdf",
+                  fileName: r.file_name || "Rulebook.pdf",
+                }
+              : {}),
+          };
+        });
       }
       return { messages, replies };
     });
     return res.json(queued);
   } catch (err) { next(err); }
+}
+
+router.get("/worker/queue", requireWorker, workerQueueHandler);
+router.get("/worker/poll", requireWorker, workerQueueHandler);
+
+// Serves locally-stored rulebook PDF bytes securely to an authenticated worker (Cloudinary URLs are delivered directly).
+router.get("/worker/rulebook-pdf/:eventId", requireWorker, async (req, res, next) => {
+  try {
+    if (req.params.eventId !== req.worker.event_id) {
+      throw new AppError(403, "FORBIDDEN", "Rulebook PDF does not belong to this worker's event");
+    }
+    const r = await db.query(
+      "SELECT rulebook_pdf_public_id, rulebook_pdf_filename, rulebook_pdf_url FROM orca.events WHERE id = $1",
+      [req.worker.event_id]
+    );
+    if (!r.rows.length || !r.rows[0].rulebook_pdf_public_id) {
+      throw new AppError(404, "RULEBOOK_PDF_NOT_FOUND", "No rulebook PDF uploaded for this event");
+    }
+    const row = r.rows[0];
+    if (row.rulebook_pdf_public_id.startsWith("local:")) {
+      const buf = storage.readLocalRulebookPdf(row.rulebook_pdf_public_id);
+      if (!buf) throw new AppError(404, "RULEBOOK_PDF_NOT_FOUND", "Rulebook PDF binary not found");
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      return res.status(200).send(buf);
+    }
+    if (row.rulebook_pdf_url) {
+      return res.redirect(302, row.rulebook_pdf_url);
+    }
+    throw new AppError(404, "RULEBOOK_PDF_NOT_FOUND", "Rulebook PDF not available");
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Serves campaign image bytes securely to an authenticated worker in the same event.
