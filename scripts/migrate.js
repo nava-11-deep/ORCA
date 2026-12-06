@@ -17,6 +17,7 @@ const SCHEMA_FILES = [
   "07_campaign_pause_and_privacy.sql",
   "08_whatsapp_delivery_receipts.sql",
   "09_rebuild_roles_allocation_statuses_media.sql",
+  "10_bugfixes_review_rulebook_statuses.sql",
 ];
 
 async function runMigrations() {

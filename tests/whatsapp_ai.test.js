@@ -47,7 +47,8 @@ describe("AI WhatsApp Bot, Gemini Classifier & Schema Parity", () => {
 
     assert.equal(aiBot.mapCategoriesToContactCategory(["INTERESTED"]), "INTERESTED");
     assert.equal(aiBot.mapCategoriesToContactCategory(["NOT_INTERESTED"]), "NOT_INTERESTED");
-    assert.equal(aiBot.mapCategoriesToContactCategory(["ANSWER_FAQ"], "INTERESTED"), "INTERESTED");
+    assert.equal(aiBot.mapCategoriesToContactCategory(["ANSWER_FAQ"], "INTERESTED"), "UNDECIDED");
+    assert.equal(aiBot.mapCategoriesToContactCategory(["GREETINGS"], "INTERESTED"), "INTERESTED");
     assert.equal(aiBot.mapCategoriesToContactCategory(["GREETINGS"], "NO_REPLY"), "UNDECIDED");
 
     assert.equal(aiBot.deriveConfidenceInt(0.92), 92);

@@ -144,10 +144,11 @@ router.post("/whatsapp/devices/:id/revoke", requireAuth, requireEvent, async (re
          WHERE id = $1`,
         [deviceId]
       );
+      const actorRole = String(req.event.role || req.user.role || "member").toUpperCase();
       await client.query(
-        `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, detail)
-         VALUES ($1, $2, $3, 'status', $4)`,
-        [req.event.id, req.user.id, req.user.name, `Revoked WhatsApp device for ${dev.member_name}`]
+        `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, event_type, detail)
+         VALUES ($1, $2, $3, 'device', 'Device Revoked', $4)`,
+        [req.event.id, req.user.id, `${req.user.name} (${actorRole})`, `Revoked WhatsApp device for ${dev.member_name}`]
       );
     });
 

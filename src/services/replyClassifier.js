@@ -22,7 +22,16 @@ function classifyReply(body) {
     };
   }
 
-  // 2. Question check & Topic identification
+  // 2. Tentative / Uncertainty check (checked BEFORE positive/negative keywords so "might join" / "not sure" -> undecided)
+  if (/\b(might|maybe|not sure|unsure|haven't decided|havent decided|let me think|i'll see|ill see|probably|tentative|depends|could be|undecided|pending)\b/i.test(lower)) {
+    return {
+      intent: "undecided",
+      confidence: 78,
+      topic: null,
+    };
+  }
+
+  // 3. Question check & Topic identification
   const isQuestion = lower.includes("?") || /\b(is|where|can|how|what|when|could)\b/i.test(lower);
   let topic = null;
   if (/\b(fee|cost|charge|free|pay|price|entry)\b/i.test(lower)) {
@@ -43,7 +52,7 @@ function classifyReply(body) {
     };
   }
 
-  // 3. Interested check
+  // 4. Interested check
   if (/\b(yes|interested|count me in|joining|sure|definitely|register|sounds good)\b/i.test(lower)) {
     return {
       intent: "interested",
@@ -52,7 +61,7 @@ function classifyReply(body) {
     };
   }
 
-  // 4. Declined check
+  // 5. Declined check
   if (/\b(no|not this time|cannot|can't|busy|skip|not interested|decline)\b/i.test(lower)) {
     return {
       intent: "declined",

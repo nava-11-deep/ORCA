@@ -271,9 +271,10 @@ var R1ids=rows.filter(function(r){return ["B","W","E"].indexOf(r.reach)>=0&&!r.o
 var S={view:"S1",loggedIn:false,auth:{mode:"login",err:"",show:false},role:"Volunteer",scope:"mine",
  camps:[{id:"R1",name:"Round 1 outreach",ch:"Both",ids:R1ids,fails:[19,28],pending:[],state:"done",when:"23 Oct, 10:20"}],
  groups:[],members:{},ctab:"All",sel:{},cpanel:null,addOpen:false,
- inboxId:null,inboxTab:"All",answered:{},answers:{},sugSent:{},
- faq:[{q:"Is there an entry fee?",a:"Free for all students. Registration is needed.",topic:"fee",status:"Approved"},{q:"Where is the venue?",a:"Main auditorium, Block C, IIT Madras.",topic:"venue",status:"Approved"},{q:"Can I bring a friend?",a:"Each person must register separately.",topic:"friend",status:"Approved"},{q:"Is accommodation provided?",a:"Waiting for the organisers’ answer.",topic:"accommodation",status:"Draft"}],
+ inboxId:null,inboxTab:"All",inboxReplies:[],humanReview:[],hrBusy:false,hrDrafts:{},hrNotes:{},answered:{},answers:{},sugSent:{},
+ faq:[],
  faqQ:"",faqA:"",waDevices:[],pairingCode:"",pairingExpiresAt:null,sheetsStatus:null,
+ rulebook:null,rulebookTitle:"Event Rulebook",rulebookDraft:"",rulebookDirty:false,rulebookSaving:false,rulebookMsg:"",rulebookErr:"",
  aud:null,ch:null,subj:"Join us at Tech Fest 2026",txt:"",photo:false,campAttachments:[],campUploading:false,campUploadErr:"",
  prev:0,sendI:0,checked:false,typed:"",
  alloc:{summary:null,volunteers:[],selectedVols:{},scope:"unassigned",busy:false},
@@ -281,12 +282,7 @@ var S={view:"S1",loggedIn:false,auth:{mode:"login",err:"",show:false},role:"Volu
  teamTempPw:null,teamDelId:null,
  pwForm:{cur:"",next:"",conf:"",err:"",ok:"",busy:false},
  imp:{step:0,dec:{},consent:false,done:false,batchId:null,issues:[],file:null},
- hist:{},log:[
-  {t:"10:20",k:"Send",txt:"Round 1 outreach · 45 messages sent · 43 delivered · 2 failed",by:"Advaith"},
-  {t:"10:58",k:"Opt-out",txt:"Aarav Mehta replied STOP · opted out",by:"System"}
- ],logTab:"All",campTab:"All",faqSaved:[]};
-rows.forEach(function(r){if(r.txt)S.log.push({t:r.time,k:"Reply",txt:r.name+" · "+LABEL[r.st]+(r.conf?" ("+r.conf+"% sure)":""),by:"Contact"})});
-S.log.sort(function(a,b){return a.t<b.t?-1:1});
+ hist:{},log:[],logTab:"All",campTab:"All",faqSaved:[]};
 
 /* ---------- derived numbers (all computed) ---------- */
 // True if a person can be reached on the chosen channel (WhatsApp, Email or Both).
@@ -342,7 +338,7 @@ function go(v){
  S.view=v;render();$("main").scrollTop=0;
  if(v==="S18"){ refreshWhatsappDevices(); loadSheetsStatus(); }
  if(v==="S_ALLOC") loadAllocationSummary();
- if(v==="S2"||v==="S3"||v==="S7"||v==="S8"||v==="S11"||v==="S12"){
+ if(v==="S2"||v==="S3"||v==="S7"||v==="S8"||v==="S11"||v==="S12"||v==="S13"||v==="S14"||v==="S15"||v==="S_RULEBOOK"){
   loadCurrentScreenData(v);
  }
 }
@@ -1440,15 +1436,63 @@ function syncGroupsFromResponse(groupsRes) {
   S.groups = deduped;
 }
 
+function normalizeActivityEntry(l) {
+  var dt = l.created_at ? new Date(l.created_at) : null;
+  var tm = dt && !isNaN(dt.getTime())
+    ? dt.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+    : (l.t || "Just now");
+  var rawKind = String(l.kind || l.category || "status").toLowerCase();
+  var KIND_LABELS = {
+    send: "Campaign Sent",
+    retry: "Delivery Retried",
+    reply: "Inbound Reply",
+    reply_sent: "Reply Sent",
+    opt_out: "Contact Opted Out",
+    opt_out_reversed: "Opt-out Reversed",
+    status: "Status Changed",
+    human_review: "Human Review Resolved",
+    rulebook: "Rulebook Updated",
+    group: "Group Updated",
+    exclude: "Exclusion Changed",
+    export: "Contacts Exported",
+    faq: "FAQ Updated",
+    import: "Contacts Imported",
+    delete_data: "Personal Data Erased",
+    allocation: "Participant Assigned",
+    team: "Team Updated",
+    device: "Device Revoked"
+  };
+  var what = (l.event_type && String(l.event_type).trim()) || KIND_LABELS[rawKind] || (l.k && String(l.k).trim()) || "Activity Recorded";
+  var detail = (l.detail && String(l.detail).trim()) || (l.summary && String(l.summary).trim()) || (l.description && String(l.description).trim()) || (l.txt && String(l.txt).trim()) || what;
+  var by = (l.actor_label && String(l.actor_label).trim()) || (l.actor_name && String(l.actor_name).trim()) || (l.actor && String(l.actor).trim()) || (l.by && String(l.by).trim()) || "System";
+  return {
+    id: l.id || null,
+    t: tm,
+    kind: rawKind,
+    k: what,
+    cat: what,
+    txt: detail,
+    actor: by,
+    by: by,
+    contactName: l.contact_name || "",
+    contactPhone: l.contact_phone || ""
+  };
+}
+
 function normalizeInboxReply(r) {
   var st = mapIntentToCode(r.intent, r.is_opted_out);
-  var tm = r.received_at ? new Date(r.received_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Recent";
+  var tm = r.received_at ? new Date(r.received_at).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "Recent";
+  var pendingMsgs = Array.isArray(r.pending_messages) ? r.pending_messages : [];
   return {
     id: r.reply_id || r.contact_id,
     reply_id: r.reply_id,
     contact_id: r.contact_id,
     name: r.name,
     col: r.college || "",
+    phone: r.phone || "",
+    ownerName: r.owner_name || "Unassigned",
+    responseStatus: r.response_status || "PENDING",
+    contactCategory: r.contact_category || "UNDECIDED",
     channel: r.channel || "whatsapp",
     reach: r.channel === "email" ? "E" : "W",
     body: r.body || "",
@@ -1463,7 +1507,11 @@ function normalizeInboxReply(r) {
     category: r.category || "",
     draft_reply: r.draft_reply || "",
     reply_sent: Boolean(r.reply_sent),
-    last_answer: r.last_answer || ""
+    last_answer: r.last_answer || "",
+    review_status: r.review_status || "resolved",
+    pendingMessages: pendingMsgs,
+    pendingCount: Number(r.pending_review_count || pendingMsgs.length || 0),
+    thread: Array.isArray(r.thread) ? r.thread : []
   };
 }
 
@@ -1473,13 +1521,19 @@ async function loadCurrentScreenData(view) {
     var needGroups = (view === "S8" || view === "S12");
     var needCamps = (view === "S2" || view === "S7" || view === "S11");
     var needInbox = (view === "S13");
+    var needHumanReview = (view === "S13" || view === "S2");
     var needFaqs = (view === "S13" || view === "S14");
+    var needLog = (view === "S15");
+    var needRulebook = (view === "S_RULEBOOK" || view === "S14" || view === "S16");
 
     var jobs = [api("/contacts").catch(function(){return null;})];
     if (needGroups) jobs.push(api("/groups").catch(function(){return null;}));
     if (needCamps) jobs.push(api("/campaigns").catch(function(){return null;}));
     if (needInbox) jobs.push(api("/inbox").catch(function(){return null;}));
+    if (needHumanReview) jobs.push(api("/human-review").catch(function(){return null;}));
     if (needFaqs) jobs.push(api("/faqs").catch(function(){return null;}));
+    if (needLog) jobs.push(api("/activity-log").catch(function(){return null;}));
+    if (needRulebook) jobs.push(api("/rulebook").catch(function(){return null;}));
 
     var resArr = await Promise.all(jobs);
     var idx = 0;
@@ -1487,7 +1541,10 @@ async function loadCurrentScreenData(view) {
     var groupsRes = needGroups ? resArr[idx++] : null;
     var campsRes = needCamps ? resArr[idx++] : null;
     var inboxRes = needInbox ? resArr[idx++] : null;
+    var hrRes = needHumanReview ? resArr[idx++] : null;
     var faqsRes = needFaqs ? resArr[idx++] : null;
+    var logRes = needLog ? resArr[idx++] : null;
+    var rbRes = needRulebook ? resArr[idx++] : null;
 
     if (campsRes && (campsRes.campaigns || campsRes.items || Array.isArray(campsRes))) {
       var campList = campsRes.campaigns || campsRes.items || (Array.isArray(campsRes) ? campsRes : []);
@@ -1502,6 +1559,16 @@ async function loadCurrentScreenData(view) {
     if (inboxRes && Array.isArray(inboxRes.replies)) {
       S.inboxReplies = inboxRes.replies.map(normalizeInboxReply);
     }
+    if (rbRes && rbRes.rulebook) {
+      S.rulebook = rbRes.rulebook;
+      if (!S.rulebookDirty) {
+        S.rulebookTitle = rbRes.rulebook.title || "Event Rulebook";
+        S.rulebookDraft = rbRes.rulebook.content || "";
+      }
+    }
+    if (hrRes && Array.isArray(hrRes.items)) {
+      S.humanReview = hrRes.items;
+    }
     if (faqsRes && Array.isArray(faqsRes.faqs)) {
       S.faq = faqsRes.faqs.map(function(f) {
         return {
@@ -1515,6 +1582,16 @@ async function loadCurrentScreenData(view) {
           owner: f.approvedByName || f.createdByName || "Team"
         };
       });
+    }
+    if (logRes && (logRes.logs || logRes.activities)) {
+      S.log = (logRes.activities || logRes.logs).map(normalizeActivityEntry);
+    }
+    if (rbRes && rbRes.rulebook) {
+      S.rulebook = rbRes.rulebook;
+      if (!S.rulebookDirty) {
+        S.rulebookTitle = rbRes.rulebook.title || "Event Rulebook";
+        S.rulebookDraft = rbRes.rulebook.content || "";
+      }
     }
     if (view === "S12") {
       var gs = allGroups();
@@ -1554,11 +1631,13 @@ async function refreshActiveEvent() {
     var pLog  = api("/activity-log").catch(function(){return null;});
     var pTeam = api("/team").catch(function(){return null;});
     var pInb  = api("/inbox").catch(function(){return null;});
+    var pHr   = api("/human-review").catch(function(){return null;});
+    var pRb   = api("/rulebook").catch(function(){return null;});
 
-    var results = await Promise.all([pDash, pCont, pGrp, pCamp, pFaq, pLog, pTeam, pInb]);
+    var results = await Promise.all([pDash, pCont, pGrp, pCamp, pFaq, pLog, pTeam, pInb, pHr, pRb]);
     var dashRes = results[0], contactsRes = results[1], groupsRes = results[2],
         campsRes = results[3], faqsRes = results[4], logRes = results[5], teamRes = results[6],
-        inboxRes = results[7];
+        inboxRes = results[7], hrRes = results[8], rbRes = results[9];
 
     if (dashRes) S.dashboard = dashRes;
 
@@ -1593,16 +1672,8 @@ async function refreshActiveEvent() {
     }
 
     if (logRes && (logRes.logs || logRes.activities)) {
-      var list = logRes.logs || logRes.activities;
-      S.log = list.map(function(l) {
-        var tm = l.created_at ? new Date(l.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : "";
-        return {
-          t: tm,
-          cat: l.category || l.kind || "Status",
-          txt: l.detail || l.summary || l.description || "",
-          actor: l.actor_label || l.actor || "System"
-        };
-      });
+      var list = logRes.activities || logRes.logs;
+      S.log = list.map(normalizeActivityEntry);
     }
 
     if (teamRes && teamRes.members) {
@@ -1624,6 +1695,16 @@ async function refreshActiveEvent() {
 
     if (inboxRes && Array.isArray(inboxRes.replies)) {
       S.inboxReplies = inboxRes.replies.map(normalizeInboxReply);
+    }
+    if (hrRes && Array.isArray(hrRes.items)) {
+      S.humanReview = hrRes.items;
+    }
+    if (rbRes && rbRes.rulebook) {
+      S.rulebook = rbRes.rulebook;
+      if (!S.rulebookDirty) {
+        S.rulebookTitle = rbRes.rulebook.title || "Event Rulebook";
+        S.rulebookDraft = rbRes.rulebook.content || "";
+      }
     }
 
 
@@ -1775,34 +1856,45 @@ function allGroups(){
 }
 var CODE_TO_INTENT = { I: "interested", Q: "question", U: "undecided", D: "declined" };
 async function setStatus(id,v){
- var r=R(id);if(!r||!guardRow(r))return;
- if(r.opt){toast("Reverse the opt-out first");return}
- if(r.st===v)return;
+ var r=R(id);
+ if(r && !guardRow(r))return;
+ if(r && r.opt){toast("Reverse the opt-out first");return}
  var intent = CODE_TO_INTENT[v];
  if(!intent){toast("Choose Interested, Question, Undecided or Declined");return}
+ if(S.hrBusy) return;
+ S.hrBusy = true; render();
  try {
    await api("/contacts/" + id + "/intent", {
      method: "PATCH",
      body: JSON.stringify({ intent: intent })
    });
-   toast(r.name + " is now " + LABEL[v]);
+   S.humanReview = (S.humanReview || []).filter(function(item){ return String(item.contactId) !== String(id); });
+   toast((r ? r.name : "Participant") + " is now " + LABEL[v]);
    await refreshActiveEvent();
  } catch(err) {
    toast(err.message);
+ } finally {
+   S.hrBusy = false; render();
  }
 }
 async function setParticipantStatus(id, status){
- var r=R(id);if(!r||!guardRow(r))return;
- if(r.opt && status!=="NOT_INTERESTED"){toast("Reverse the opt-out first");return}
+ var r=R(id);
+ if(r && !guardRow(r))return;
+ if(r && r.opt && status!=="NOT_INTERESTED"){toast("Reverse the opt-out first");return}
+ if(S.hrBusy) return;
+ S.hrBusy = true; render();
  try {
    await api("/contacts/" + id + "/status", {
      method: "PATCH",
      body: JSON.stringify({ status: status })
    });
-   toast(r.name + " marked as " + (STATUS_LABELS[status] || status));
+   S.humanReview = (S.humanReview || []).filter(function(item){ return String(item.contactId) !== String(id); });
+   toast((r ? r.name : "Participant") + " marked as " + (STATUS_LABELS[status] || status));
    await refreshActiveEvent();
  } catch(err) {
    toast(err.message);
+ } finally {
+   S.hrBusy = false; render();
  }
 }
 async function allocateSelected(volunteerId){
@@ -1881,18 +1973,27 @@ async function confirmReverse(id){
    render();
  }
 }
-async function answerWith(replyId,text,faqId){
- if(!text){toast("Write a reply first");return}
+async function answerWith(replyId,text,faqId,contactId){
+ var cleanText = String(text || "").trim();
+ if(!cleanText){toast("Write a reply first");return}
+ if(S.hrBusy) return;
+ S.hrBusy = true; render();
  try {
    await api("/replies/" + replyId + "/answer", {
      method: "POST",
-     body: JSON.stringify({ body: text, faqId: faqId || null })
+     body: JSON.stringify({ body: cleanText, faqId: faqId || null })
    });
    S.draft="";
+   if (contactId) {
+     if (S.hrDrafts) delete S.hrDrafts[contactId];
+     S.humanReview = (S.humanReview || []).filter(function(item){ return String(item.contactId) !== String(contactId); });
+   }
    toast("Reply queued for your WhatsApp bot");
    await refreshActiveEvent();
  } catch(err) {
    toast(err.message);
+ } finally {
+   S.hrBusy = false; render();
  }
 }
 async function toggleExclude(id){
@@ -2352,6 +2453,16 @@ async function openEvent(id){
  S.view = (ME && ME.mustChangePassword) ? "S_FORCE_PW" : "S2";
  S.scope = isC() ? "team" : "mine";
  S.sel = {};
+ S.inboxId = null;
+ S.humanReview = [];
+ S.hrDrafts = {};
+ S.hrNotes = {};
+ S.rulebook = null;
+ S.rulebookTitle = "Event Rulebook";
+ S.rulebookDraft = "";
+ S.rulebookDirty = false;
+ S.rulebookMsg = "";
+ S.rulebookErr = "";
  render();
  toast("Opened " + (evObj ? evObj.name : "event"));
  await refreshActiveEvent();
@@ -2748,7 +2859,7 @@ function S14(){
     '<button class="b"'+(mine?"":" disabled")+' onclick="S.faqEdit=\''+f.id+'\';render()">Edit</button>'+
     (S.faqDel===f.id?'<button class="d" onclick="deleteFaq(\''+f.id+'\')">Confirm</button>':'<button class="b"'+(mine?"":" disabled")+' onclick="S.faqDel=\''+f.id+'\';render()">Delete</button>')+'</td></tr>'}).join("")+'</table>'+
  '<div class="small" style="margin-top:10px">'+(coord?"You can approve answers.":"Only coordinators approve answers. You can edit and delete the answers you added.")+'</div></div>'+
- '<div class="box"><div class="h2">Auto-reply</div><div class="small">Off by default. When off, ORCA only suggests approved answers and you press Approve and send.</div><div class="row"><button class="'+(coord?"p":"b lock")+'" '+(coord?"":"disabled")+' onclick="toggleAuto()">'+(S.auto?"Switch off":"Switch on")+'</button><span class="chip '+(S.auto?"g":"")+'">'+(S.auto?"On":"Off")+'</span>'+(coord?"":'<span class="small">Coordinators only</span>')+'</div></div>';
+ '<div class="box"><div class="h2">Auto-reply</div><div class="small">Off by default. When off, ORCA only suggests approved answers and you press Approve and send.</div><div class="row"><button class="'+(coord?"p":"b lock")+'" '+(coord?"":"disabled")+' onclick="toggleAuto()">'+(S.auto?"Switch off":"Switch on")+'</button><span class="chip '+(S.auto?"g":"")+'">'+(S.auto?"On":"Off")+'</span>'+(coord?"":'<span class="small">Coordinators only</span>')+'<button class="b" onclick="go(\'S_RULEBOOK\')">Open Rulebook Editor</button></div></div>';
 }
 async function faqDocUpload(f){
  try {
@@ -2834,7 +2945,7 @@ async function deleteFaq(id){
 
 // SCREENS 3 AND SHELL: settings pages (event setup, team, channels), the sidebar, render, and startup (boot).
 /* ---------- settings ---------- */
-function S16(){var e=evById(ACTIVE);return '<h1>Event setup</h1>'+'<div class="box"><div class="two">'+[["Event name",e.name],["Date",e.date],["Time zone",e.tz],["Registration link",e.link]].map(function(x){return '<div><div class="lbl">'+x[0]+'</div><div style="font-weight:700;margin-top:4px">'+x[1]+'</div></div>'}).join("")+'</div><div class="small" style="margin-top:14px">'+e.desc+'</div><div class="row" style="margin-top:14px">'+(isC()?'<button class="b" onclick="evEdit(\''+e.id+'\');go(\'S0\')">Edit on the Events page</button>':'<span class="chip">Only coordinators can edit event details</span>')+'</div></div>'+
+function S16(){var e=evById(ACTIVE);return '<h1>Event setup</h1>'+'<div class="box"><div class="two">'+[["Event name",e.name],["Date",e.date],["Time zone",e.tz],["Registration link",e.link]].map(function(x){return '<div><div class="lbl">'+x[0]+'</div><div style="font-weight:700;margin-top:4px">'+x[1]+'</div></div>'}).join("")+'</div><div class="small" style="margin-top:14px">'+e.desc+'</div><div class="row" style="margin-top:14px">'+(isC()?'<button class="b" onclick="evEdit(\''+e.id+'\');go(\'S0\')">Edit on the Events page</button>':'<span class="chip">Only coordinators can edit event details</span>')+'<button class="b" onclick="go(\'S_RULEBOOK\')">Event Rulebook</button></div></div>'+
  '<div class="box"><div class="h2">Quiet hours</div><div class="small">No messages are sent between 9 PM and 8 AM.</div></div>'}
 function S17(){
  var members = Array.isArray(TEAM_PEOPLE) ? TEAM_PEOPLE : [];
@@ -3006,31 +3117,234 @@ async function deleteUser(i){
    toast(err.message);
  }
 }
+function renderThreadHistory(thread){
+ if(!Array.isArray(thread) || !thread.length) return '<div class="small" style="margin-top:8px">No conversation history yet.</div>';
+ return '<div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;max-height:300px;overflow-y:auto;padding-right:4px">' +
+   thread.map(function(m){
+     var isOut = m.kind === "outbound_campaign" || m.kind === "outbound_reply";
+     var dtStr = m.timestamp ? new Date(m.timestamp).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+     var meta = [esc(m.senderLabel || (isOut ? "Team" : "Participant")), dtStr];
+     if (m.category) meta.push(esc(m.category) + (m.confidence ? " · " + Number(m.confidence) + "%" : ""));
+     if (m.deliveryStatus) meta.push("Status: " + esc(m.deliveryStatus));
+     return '<div class="msg' + (isOut ? " me" : "") + '" style="margin:0">' +
+       '<div>' + esc(m.body || "") + '</div>' +
+       '<div class="small">' + meta.filter(Boolean).join(" · ") + '</div>' +
+     '</div>';
+   }).join("") +
+ '</div>';
+}
+
+async function resolveHumanReview(contactId, action, overrideStatus){
+ if(S.hrBusy) return;
+ var draft = (($("hr_reply") && $("hr_reply").value) || (S.hrDrafts && S.hrDrafts[contactId]) || "").trim();
+ var selStatus = overrideStatus || (($("hr_status_sel") && $("hr_status_sel").value) || "");
+ var noteVal = (($("hr_note") && $("hr_note").value) || (S.hrNotes && S.hrNotes[contactId]) || "").trim();
+ var faqPick = ($("hr_faq_sel") && $("hr_faq_sel").value) || "";
+
+ if (action === "reply" && !draft) {
+   toast("Write a reply before clicking Send & Resolve");
+   return;
+ }
+ if (action === "status" && !selStatus) {
+   toast("Choose a new status first");
+   return;
+ }
+
+ S.hrBusy = true; render();
+ try {
+   var hrItem = (S.humanReview || []).filter(function(x){ return String(x.contactId) === String(contactId); })[0];
+   var replyIds = hrItem && Array.isArray(hrItem.pendingMessages)
+     ? hrItem.pendingMessages.map(function(m){ return m.replyId; }).filter(Boolean)
+     : undefined;
+
+   var payload = {
+     action: action,
+     replyIds: replyIds && replyIds.length ? replyIds : undefined,
+     note: noteVal || undefined
+   };
+   if (action === "reply" || (action === "status" && draft)) {
+     payload.replyText = draft;
+     if (faqPick) payload.faqId = faqPick;
+   }
+   if (selStatus) {
+     payload.status = selStatus;
+   }
+
+   var res = await api("/human-review/" + contactId + "/resolve", {
+     method: "POST",
+     body: JSON.stringify(payload)
+   });
+
+   if (S.hrDrafts) delete S.hrDrafts[contactId];
+   if (S.hrNotes) delete S.hrNotes[contactId];
+   S.humanReview = (S.humanReview || []).filter(function(x){ return String(x.contactId) !== String(contactId); });
+
+   // Auto-advance selection to the next remaining pending review contact cleanly (never stale)
+   if (S.inboxTab === "Needs review" || S.inboxTab === "Human Review") {
+     S.inboxId = S.humanReview.length ? S.humanReview[0].contactId : null;
+   }
+
+   var msg = action === "dismiss"
+     ? "Review dismissed (" + (res.resolvedCount || 0) + " message(s) cleared)"
+     : (res.answer ? "Reply queued & human review resolved" : "Human review resolved");
+   toast(msg);
+   await refreshActiveEvent();
+ } catch(err) {
+   toast(err.message);
+ } finally {
+   S.hrBusy = false; render();
+ }
+}
+
+function applyHrFaqTemplate(contactId, faqId){
+ var f = (S.faq || []).filter(function(x){ return String(x.id) === String(faqId); })[0];
+ if(!f) return;
+ if(!S.hrDrafts) S.hrDrafts = {};
+ S.hrDrafts[contactId] = f.a || "";
+ if($("hr_reply")) $("hr_reply").value = f.a || "";
+}
+
 function S13(){
- var all = Array.isArray(S.inboxReplies)
-   ? S.inboxReplies
-   : []; /* Inbox is sourced only from persisted reply records. */
+ var all = Array.isArray(S.inboxReplies) ? S.inboxReplies : [];
+ var hrQueue = Array.isArray(S.humanReview) ? S.humanReview : [];
+ var isHrTab = (S.inboxTab === "Needs review" || S.inboxTab === "Human Review");
+
+ // Merge human review queue items cleanly so even contacts whose latest reply wasn't HUMAN_REVIEW still appear if they have pending reviews
  var cntBy = function(code){ return all.filter(function(r){ return (r.opt ? "O" : r.st) === code; }).length; };
- var tabs = [["All", all.length], ["Interested", cntBy("I")], ["Questions", cntBy("Q")], ["Needs review", cntBy("U")], ["Declined", cntBy("D")], ["Opted out", cntBy("O")]];
+ var totalPendingMsgs = hrQueue.reduce(function(acc, x){ return acc + Number(x.pendingCount || (x.pendingMessages ? x.pendingMessages.length : 0)); }, 0);
+ var reviewBadgeCount = hrQueue.length || cntBy("U");
+
+ var tabs = [
+   ["All", all.length],
+   ["Needs review", reviewBadgeCount, totalPendingMsgs > hrQueue.length ? " (" + totalPendingMsgs + " msgs)" : ""],
+   ["Questions", cntBy("Q")],
+   ["Interested", cntBy("I")],
+   ["Declined", cntBy("D")],
+   ["Opted out", cntBy("O")]
+ ];
+
+ if (isHrTab) {
+   // Fallback to undecided replies from inbox if hrQueue is empty while legacy undecided contacts exist
+   var hrList = hrQueue.length ? hrQueue : all.filter(function(r){ return !r.opt && (r.st === "U" || r.review_status === "pending" || r.pendingCount > 0); }).map(function(r){
+     return {
+       contactId: r.contact_id,
+       name: r.name,
+       college: r.col,
+       phone: r.phone,
+       ownerName: r.ownerName,
+       responseStatus: r.responseStatus,
+       isOptedOut: r.opt,
+       latestReplyId: r.reply_id,
+       latestReceivedAt: null,
+       pendingCount: (r.pendingMessages && r.pendingMessages.length) || 1,
+       pendingMessages: (r.pendingMessages && r.pendingMessages.length) ? r.pendingMessages : [{ replyId: r.reply_id, body: r.txt, category: r.category || "HUMAN_REVIEW", confidence: r.conf, receivedAt: null, draftReply: r.draft_reply }],
+       thread: r.thread || []
+     };
+   });
+
+   var selHr = S.inboxId
+     ? hrList.filter(function(x){ return String(x.contactId) === String(S.inboxId) || String(x.latestReplyId) === String(S.inboxId); })[0]
+     : (hrList[0] || null);
+   if (selHr && !S.inboxId) S.inboxId = selHr.contactId;
+
+   return '<div class="row" style="justify-content:space-between;margin:0 0 8px"><h1 style="margin:0">Inbox & Human Review</h1><button class="b" onclick="loadCurrentScreenData(\'S13\')">Refresh</button></div>' +
+     how("All consecutive HUMAN_REVIEW and uncertain messages are preserved chronologically per contact so no earlier message is lost.") +
+     '<div class="row">' + tabs.map(function(t){ return '<span class="chip ' + ((S.inboxTab === t[0] || (t[0] === "Needs review" && isHrTab)) ? "on" : "") + '" onclick="S.inboxTab=\'' + t[0] + '\';S.inboxId=null;render()">' + esc(t[0] === "Needs review" ? "Human Review" : t[0]) + ' <span class="c">' + t[1] + (t[2] || "") + '</span></span>'; }).join("") + '</div>' +
+     '<div class="two" style="grid-template-columns:340px 1fr;margin-top:8px"><div class="box" style="padding:8px">' +
+     (hrList.length ? hrList.map(function(item){
+       var isSel = selHr && String(selHr.contactId) === String(item.contactId);
+       var lastMsg = item.pendingMessages && item.pendingMessages.length ? item.pendingMessages[item.pendingMessages.length - 1] : null;
+       var tm = item.latestReceivedAt ? new Date(item.latestReceivedAt).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "Pending";
+       return '<div class="rp ' + (isSel ? "on" : "") + '" onclick="S.inboxId=\'' + esc(item.contactId) + '\';render()">' +
+         '<div class="row" style="justify-content:space-between;margin:0"><b>' + esc(item.name) + '</b><span class="small">' + esc(tm) + '</span></div>' +
+         '<div class="small" style="margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(lastMsg ? lastMsg.body : "") + '</div>' +
+         '<div class="row" style="gap:6px;margin-top:6px"><span class="chip a">' + Number(item.pendingCount || 1) + ' pending message' + (Number(item.pendingCount || 1) === 1 ? '' : 's') + '</span>' + (item.ownerName ? '<span class="chip">' + esc(item.ownerName) + '</span>' : '') + '</div>' +
+       '</div>';
+     }).join("") : '<div style="padding:18px;text-align:center"><div class="chip g">All caught up</div><p class="small" style="margin-top:8px">No unresolved Human Review messages.</p></div>') +
+     '</div><div class="box">' + (selHr ? humanReviewPanel(selHr) : '<p class="small">Select a contact from the Human Review queue on the left.</p>') + '</div></div>';
+ }
+
  var list = all.filter(function(r){
    var t = S.inboxTab, st = r.opt ? "O" : r.st;
    if (t === "All") return true;
    if (t === "Interested") return st === "I";
    if (t === "Questions") return st === "Q";
-   if (t === "Needs review") return st === "U";
    if (t === "Declined") return st === "D";
    return st === "O";
  });
- var sel = S.inboxId ? list.filter(function(x){ return String(x.id) === String(S.inboxId) || String(x.reply_id) === String(S.inboxId); })[0] : null;
- return '<h1>Inbox</h1>' + how("Every reply in one list. AI classifies each incoming WhatsApp message and suggests replies from approved FAQs.") +
- '<div class="row">' + tabs.map(function(t){ return '<span class="chip ' + (S.inboxTab === t[0] ? "on" : "") + '" onclick="S.inboxTab=\'' + t[0] + '\';S.inboxId=null;render()">' + t[0] + ' <span class="c">' + t[1] + '</span></span>'; }).join("") + '</div>' +
- '<div class="two" style="grid-template-columns:320px 1fr;margin-top:8px"><div class="box" style="padding:8px">' +
+ var sel = S.inboxId ? list.filter(function(x){ return String(x.id) === String(S.inboxId) || String(x.reply_id) === String(S.inboxId) || String(x.contact_id) === String(S.inboxId); })[0] : (list[0] || null);
+ return '<div class="row" style="justify-content:space-between;margin:0 0 8px"><h1 style="margin:0">Inbox & Human Review</h1><button class="b" onclick="loadCurrentScreenData(\'S13\')">Refresh</button></div>' +
+ how("Every reply in one list. AI classifies each incoming WhatsApp message and routes unclear or multi-part messages to Human Review.") +
+ '<div class="row">' + tabs.map(function(t){ return '<span class="chip ' + (S.inboxTab === t[0] ? "on" : "") + '" onclick="S.inboxTab=\'' + t[0] + '\';S.inboxId=null;render()">' + esc(t[0] === "Needs review" ? "Human Review" : t[0]) + ' <span class="c">' + t[1] + (t[2] || "") + '</span></span>'; }).join("") + '</div>' +
+ '<div class="two" style="grid-template-columns:340px 1fr;margin-top:8px"><div class="box" style="padding:8px">' +
  (list.length ? list.map(function(r){
    var st = r.opt ? "O" : r.st;
    var isSel = sel && String(sel.id) === String(r.id);
-   return '<div class="rp ' + (isSel ? "on" : "") + '" onclick="S.inboxId=\'' + r.id + '\';render()"><div class="row" style="justify-content:space-between;margin:0"><b>' + r.name + '</b><span class="small">' + r.time + '</span></div><div class="row" style="gap:6px;margin-top:4px">' + chipFor(st) + (r.category ? '<span class="chip bl" style="font-size:11px">' + r.category + '</span>' : '') + '</div></div>';
+   return '<div class="rp ' + (isSel ? "on" : "") + '" onclick="S.inboxId=\'' + esc(r.id) + '\';render()">' +
+     '<div class="row" style="justify-content:space-between;margin:0"><b>' + esc(r.name) + '</b><span class="small">' + esc(r.time) + '</span></div>' +
+     '<div class="row" style="gap:6px;margin-top:4px">' + chipFor(st) + (r.pendingCount > 0 ? '<span class="chip a">' + r.pendingCount + ' review</span>' : '') + (r.category ? '<span class="chip bl" style="font-size:11px">' + esc(r.category) + '</span>' : '') + '</div>' +
+   '</div>';
  }).join("") : '<p class="small" style="padding:12px">No replies in this list.</p>') +
  '</div><div class="box">' + (sel ? v4ReplyPanel(sel) : '<p class="small">Pick a reply on the left.</p>') + '</div></div>';
+}
+
+function humanReviewPanel(item){
+ var cid = item.contactId;
+ var approvedFaqs = (S.faq || []).filter(function(f){ return f.status === "Approved"; });
+ var draftVal = (S.hrDrafts && S.hrDrafts[cid] !== undefined) ? S.hrDrafts[cid] : ((item.pendingMessages[item.pendingMessages.length - 1] && item.pendingMessages[item.pendingMessages.length - 1].draftReply) || "");
+ var noteVal = (S.hrNotes && S.hrNotes[cid]) || "";
+ var dis = S.hrBusy ? " disabled" : "";
+
+ var pendingHtml = (item.pendingMessages || []).map(function(pm, idx){
+   var dt = pm.receivedAt ? new Date(pm.receivedAt).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "Pending";
+   return '<div class="iss" style="margin-top:8px">' +
+     '<div class="row" style="justify-content:space-between;margin:0">' +
+       '<b>Message #' + (idx + 1) + '</b>' +
+       '<div class="row" style="gap:6px;margin:0">' +
+         '<span class="chip a">' + esc(pm.category || "HUMAN_REVIEW") + (pm.confidence !== null && pm.confidence !== undefined ? " · " + Number(pm.confidence) + "%" : "") + '</span>' +
+         '<span class="small">' + esc(dt) + '</span>' +
+       '</div>' +
+     '</div>' +
+     '<div style="margin-top:6px;white-space:pre-wrap">' + esc(pm.body || "(no text)") + '</div>' +
+     (pm.draftReply ? '<div class="small" style="margin-top:6px">AI Draft Suggestion: <i>' + esc(pm.draftReply) + '</i></div>' : '') +
+   '</div>';
+ }).join("");
+
+ return '<div class="row" style="justify-content:space-between;align-items:flex-start">' +
+   '<div><b style="font-size:18px">' + esc(item.name) + '</b>' +
+     '<div class="small">' + esc(item.college || "No college") + (item.phone ? " · " + esc(item.phone) : "") + ' · Owner: ' + esc(item.ownerName || "Unassigned") + '</div>' +
+   '</div>' +
+   '<div class="row" style="gap:6px;margin:0">' + statusChipHtml({ responseStatus: item.responseStatus, opt: item.isOptedOut }) + '<span class="chip a">' + Number(item.pendingCount || 1) + ' pending</span></div>' +
+ '</div>' +
+ '<div class="box tint a" style="box-shadow:none;margin-top:12px">' +
+   '<div class="lbl">Pending Human Review Messages (chronological)</div>' +
+   (pendingHtml || '<p class="small">No pending review messages.</p>') +
+ '</div>' +
+ '<div style="margin-top:14px"><div class="lbl">Full Conversation Thread</div>' + renderThreadHistory(item.thread) + '</div>' +
+ (item.isOptedOut
+   ? '<div class="tint r" style="margin-top:14px"><div class="lbl">Opted out participant</div><p class="small">This participant opted out. You can dismiss this review item or reverse opt-out from their profile first.</p><button class="b"' + dis + ' onclick="resolveHumanReview(\'' + esc(cid) + '\',\'dismiss\')">Dismiss Review</button></div>'
+   : '<div class="box" style="box-shadow:none;margin-top:14px;background:var(--soft)">' +
+       '<div class="lbl">Resolve Human Review</div>' +
+       (approvedFaqs.length ? '<div class="row" style="margin-top:8px"><select id="hr_faq_sel" style="flex:1" onchange="applyHrFaqTemplate(\'' + esc(cid) + '\',this.value)"><option value="">Optional: insert an approved FAQ answer…</option>' + approvedFaqs.map(function(f){ return '<option value="' + esc(f.id) + '">' + esc(f.q) + '</option>'; }).join("") + '</select></div>' : '') +
+       '<div class="row" style="margin-top:8px"><textarea id="hr_reply" style="min-height:80px;width:100%" placeholder="Write a WhatsApp reply to ' + esc(item.name.split(" ")[0]) + '…" oninput="if(!S.hrDrafts)S.hrDrafts={};S.hrDrafts[\'' + esc(cid) + '\']=this.value">' + esc(draftVal) + '</textarea></div>' +
+       '<div class="two" style="margin-top:8px;gap:8px">' +
+         '<select id="hr_status_sel"><option value="">Keep current status (' + esc(STATUS_LABELS[item.responseStatus] || item.responseStatus) + ')</option>' +
+           ["INTERESTED", "PENDING", "NEED_TIME_TO_DECIDE", "NOT_INTERESTED"].map(function(st){ return '<option value="' + st + '">' + esc(STATUS_LABELS[st]) + '</option>'; }).join("") +
+         '</select>' +
+         '<input id="hr_note" placeholder="Optional resolution note…" value="' + esc(noteVal) + '" oninput="if(!S.hrNotes)S.hrNotes={};S.hrNotes[\'' + esc(cid) + '\']=this.value">' +
+       '</div>' +
+       '<div class="row" style="margin-top:12px;justify-content:space-between">' +
+         '<div class="row" style="margin:0;gap:6px">' +
+           '<button class="b"' + dis + ' onclick="resolveHumanReview(\'' + esc(cid) + '\',\'status\',\'INTERESTED\')">Mark Interested</button>' +
+           '<button class="b"' + dis + ' onclick="resolveHumanReview(\'' + esc(cid) + '\',\'status\',\'PENDING\')">Mark Pending</button>' +
+           '<button class="b"' + dis + ' onclick="resolveHumanReview(\'' + esc(cid) + '\',\'status\',\'NOT_INTERESTED\')">Mark Not Interested</button>' +
+         '</div>' +
+         '<div class="row" style="margin:0;gap:8px">' +
+           '<button class="b"' + dis + ' onclick="resolveHumanReview(\'' + esc(cid) + '\',\'dismiss\')">Dismiss Review</button>' +
+           '<button class="p"' + dis + ' onclick="resolveHumanReview(\'' + esc(cid) + '\',\'reply\')">' + (S.hrBusy ? 'Saving…' : 'Send Reply & Resolve') + '</button>' +
+         '</div>' +
+       '</div>' +
+     '</div>');
 }
 
 function v4ReplyPanel(r){
@@ -3041,22 +3355,144 @@ function v4ReplyPanel(r){
  })[0] || approvedFaqs[0] || null;
  var suggestedText = r.draft_reply || (matchedFaq ? matchedFaq.a : "");
  var ansText = r.last_answer || S.answers[r.reply_id] || "";
- var h = '<div class="row" style="justify-content:space-between"><div><b style="font-size:18px">' + r.name + '</b> <span class="small">· ' + (r.col || "No college") + ' · ' + REACHTXT[r.reach || "W"] + '</span></div>' +
-   '<div class="row" style="gap:6px;margin:0">' + (r.answered ? '<span class="chip g">Answered</span>' : '') + (r.category ? '<span class="chip bl">' + r.category + '</span>' : '') + chipFor(st) + '</div></div>';
- h += '<div class="msg">' + (r.txt || "(attachment only)") + ' <div class="small">' + r.time + ' · ' + r.conf + '% confidence</div></div>';
- if (ansText) h += '<div class="msg me">' + ansText + '</div>';
- if (st === "Q") {
-   if (r.answered && !S.draft) return h + '<p class="small">Answered. You can still type another reply below if needed.</p>';
-   if (suggestedText) {
-     var faqIdArg = matchedFaq ? "'" + matchedFaq.id + "'" : "null";
-     h += '<div class="box tint b" style="box-shadow:none;margin-top:12px"><div class="lbl">' + (r.draft_reply ? "Gemini AI Draft Reply" : "Suggested answer · approved FAQ") + '</div><p>' + suggestedText + '</p><div class="row"><button class="p" onclick="answerWith(\'' + r.reply_id + '\',' + JSON.stringify(suggestedText) + ',' + faqIdArg + ')">Approve and send</button><button class="b" onclick="S.draft=' + JSON.stringify(suggestedText) + ';render()">Edit first</button></div></div>';
-   }
-   return h + '<div class="row" style="margin-top:14px"><textarea id="rb" style="min-height:70px" placeholder="Write a reply to ' + r.name.split(" ")[0] + '…">' + (S.draft || "") + '</textarea></div><div class="row" style="justify-content:flex-end"><button class="p" onclick="answerWith(\'' + r.reply_id + '\',$(\'rb\').value,null)">Send reply</button></div>';
+ var dis = S.hrBusy ? " disabled" : "";
+
+ var h = '<div class="row" style="justify-content:space-between"><div><b style="font-size:18px">' + esc(r.name) + '</b> <span class="small">· ' + esc(r.col || "No college") + (r.phone ? " · " + esc(r.phone) : "") + ' · ' + REACHTXT[r.reach || "W"] + '</span></div>' +
+   '<div class="row" style="gap:6px;margin:0">' + (r.answered ? '<span class="chip g">Answered</span>' : '') + (r.category ? '<span class="chip bl">' + esc(r.category) + '</span>' : '') + statusChipHtml({ responseStatus: r.responseStatus, opt: r.opt }) + chipFor(st) + '</div></div>';
+
+ if (Array.isArray(r.pendingMessages) && r.pendingMessages.length > 0) {
+   h += '<div class="box tint a" style="box-shadow:none;margin-top:10px"><div class="lbl">Pending Human Review Messages (' + r.pendingMessages.length + ')</div>' +
+     r.pendingMessages.map(function(pm, idx){
+       var dt = pm.receivedAt ? new Date(pm.receivedAt).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+       return '<div class="iss" style="margin-top:6px"><div class="row" style="justify-content:space-between;margin:0"><b>Message #' + (idx + 1) + '</b><span class="small">' + esc(pm.category || "HUMAN_REVIEW") + (dt ? " · " + esc(dt) : "") + '</span></div><div style="margin-top:4px">' + esc(pm.body || "") + '</div></div>';
+     }).join("") +
+     '<div class="row" style="margin-top:8px"><button class="p" onclick="S.inboxTab=\'Needs review\';S.inboxId=\'' + esc(r.contact_id) + '\';render()">Open in Human Review Queue</button></div></div>';
  }
- if (st === "U") return h + '<div class="box tint a" style="box-shadow:none;margin-top:12px"><div class="lbl">ORCA needs review (' + r.conf + '% sure)</div><p class="small">Choose the right label:</p><div class="row">' + ["I","Q","D"].map(function(x){ return '<button class="b" onclick="setStatus(\'' + r.contact_id + '\',\'' + x + '\')">' + LABEL[x] + '</button>'; }).join("") + '</div></div>';
- if (st === "I") return h + '<div class="box tint g" style="box-shadow:none;margin-top:12px"><div class="lbl">Interested · ' + r.conf + '% sure</div><p class="small">Marked interested. Create a follow-up campaign or adjust label.</p><div class="row"><button class="p" onclick="startFollowUp()">Create follow-up for Interested</button><button class="b" onclick="setStatus(\'' + r.contact_id + '\',\'U\')">Mark undecided</button></div></div>';
- if (st === "D") return h + '<div class="row" style="margin-top:12px"><span class="small">Declined.</span><button class="b" onclick="setStatus(\'' + r.contact_id + '\',\'I\')">Mark interested</button></div>';
- return h + (S.reverseFor === r.contact_id ? reverseForm(r.contact_id) : '<div class="tint r"><div class="lbl">Opted out</div><p class="small">They will not receive further messages.</p><button class="b" onclick="reverseOpt(\'' + r.contact_id + '\')">Reverse opt-out (needs a reason)</button></div>');
+
+ if (Array.isArray(r.thread) && r.thread.length) {
+   h += '<div style="margin-top:10px"><div class="lbl">Conversation Thread</div>' + renderThreadHistory(r.thread) + '</div>';
+ } else {
+   h += '<div class="msg">' + esc(r.txt || "(attachment only)") + ' <div class="small">' + esc(r.time) + ' · ' + r.conf + '% confidence</div></div>';
+   if (ansText) h += '<div class="msg me">' + esc(ansText) + '</div>';
+ }
+
+ if (st === "Q") {
+   if (r.answered && !S.draft) return h + '<p class="small" style="margin-top:10px">Reply sent/queued. Type below to send another follow-up.</p>' + '<div class="row" style="margin-top:8px"><textarea id="rb" style="min-height:64px" placeholder="Write a follow-up reply…">' + esc(S.draft || "") + '</textarea></div><div class="row" style="justify-content:flex-end"><button class="p"' + dis + ' onclick="answerWith(\'' + esc(r.reply_id) + '\',$(\'rb\').value,null,\'' + esc(r.contact_id) + '\')">Send reply</button></div>';
+   if (suggestedText) {
+     var faqIdArg = matchedFaq ? "'" + esc(matchedFaq.id) + "'" : "null";
+     h += '<div class="box tint b" style="box-shadow:none;margin-top:12px"><div class="lbl">' + (r.draft_reply ? "Gemini AI Draft Reply" : "Suggested answer · approved FAQ") + '</div><p>' + esc(suggestedText) + '</p><div class="row"><button class="p"' + dis + ' onclick="answerWith(\'' + esc(r.reply_id) + '\',' + JSON.stringify(suggestedText) + ',' + faqIdArg + ',\'' + esc(r.contact_id) + '\')">Approve and send</button><button class="b" onclick="S.draft=' + JSON.stringify(suggestedText) + ';render()">Edit first</button></div></div>';
+   }
+   return h + '<div class="row" style="margin-top:14px"><textarea id="rb" style="min-height:70px" placeholder="Write a reply to ' + esc(r.name.split(" ")[0]) + '…">' + esc(S.draft || "") + '</textarea></div><div class="row" style="justify-content:flex-end"><button class="p"' + dis + ' onclick="answerWith(\'' + esc(r.reply_id) + '\',$(\'rb\').value,null,\'' + esc(r.contact_id) + '\')">Send reply</button></div>';
+ }
+ if (st === "U") return h + '<div class="box tint a" style="box-shadow:none;margin-top:12px"><div class="lbl">ORCA needs review (' + r.conf + '% sure)</div><p class="small">Choose the right label or resolve from Human Review:</p><div class="row">' + ["I","Q","D"].map(function(x){ return '<button class="b"' + dis + ' onclick="setStatus(\'' + esc(r.contact_id) + '\',\'' + x + '\')">' + LABEL[x] + '</button>'; }).join("") + '<button class="b"' + dis + ' onclick="resolveHumanReview(\'' + esc(r.contact_id) + '\',\'dismiss\')">Dismiss Review</button></div></div>';
+ if (st === "I") return h + '<div class="box tint g" style="box-shadow:none;margin-top:12px"><div class="lbl">Interested · ' + r.conf + '% sure</div><p class="small">Marked interested. Create a follow-up campaign or adjust label.</p><div class="row"><button class="p" onclick="startFollowUp()">Create follow-up for Interested</button><button class="b"' + dis + ' onclick="setStatus(\'' + esc(r.contact_id) + '\',\'U\')">Mark undecided</button></div></div>';
+ if (st === "D") return h + '<div class="row" style="margin-top:12px"><span class="small">Declined.</span><button class="b"' + dis + ' onclick="setStatus(\'' + esc(r.contact_id) + '\',\'I\')">Mark interested</button></div>';
+ return h + (S.reverseFor === r.contact_id ? reverseForm(r.contact_id) : '<div class="tint r" style="margin-top:12px"><div class="lbl">Opted out</div><p class="small">They will not receive further messages.</p><button class="b" onclick="reverseOpt(\'' + esc(r.contact_id) + '\')">Reverse opt-out (needs a reason)</button></div>');
+}
+
+function S15(){
+ var t = S.logTab || "All";
+ var allLogs = Array.isArray(S.log) ? S.log.map(function(e){
+   return (e && e.k && e.by) ? e : normalizeActivityEntry(e || {});
+ }) : [];
+ var f = allLogs.filter(function(e){
+   var kind = String(e.kind || "").toLowerCase();
+   if (t === "All") return true;
+   if (t === "Sends") return kind === "send" || kind === "retry";
+   if (t === "Replies") return kind === "reply" || kind === "reply_sent" || kind === "human_review";
+   if (t === "Opt-outs") return kind === "opt_out" || kind === "opt_out_reversed";
+   return kind !== "send" && kind !== "retry" && kind !== "reply" && kind !== "reply_sent" && kind !== "human_review" && kind !== "opt_out" && kind !== "opt_out_reversed";
+ });
+ return '<div class="row" style="justify-content:space-between;margin:0 0 8px"><h1 style="margin:0">Activity log</h1><button class="b" onclick="loadCurrentScreenData(\'S15\')">Refresh log</button></div>' +
+   how("Audit log of every event action, newest first: timestamp, event type, participant/context details, and actor.") +
+   '<div class="row">' + ["All","Sends","Replies","Opt-outs","Changes"].map(function(x){
+     return '<span class="chip ' + (t === x ? "on" : "") + '" onclick="S.logTab=\'' + x + '\';render()">' + x + '</span>';
+   }).join("") + '</div>' +
+   '<div class="box"><div class="tblwrap"><table><tr><th>Time</th><th>What happened</th><th>Detail</th><th>By</th></tr>' +
+   (f.length ? f.slice(0, 80).map(function(e){
+     return '<tr><td class="small">' + esc(e.t || "Just now") + '</td><td><span class="chip">' + esc(e.k || "Activity Recorded") + '</span></td><td>' + esc(e.txt || "—") + '</td><td class="small">' + esc(e.by || "System") + '</td></tr>';
+   }).join("") : '<tr><td colspan="4" class="small">No activity entries in this filter yet.</td></tr>') +
+   '</table></div></div>';
+}
+
+async function saveRulebook(){
+ if(S.rulebookSaving) return;
+ var titleEl = $("rb_title"), contentEl = $("rb_content");
+ var title = ((titleEl ? titleEl.value : S.rulebookTitle) || "Event Rulebook").trim();
+ var content = String((contentEl ? contentEl.value : S.rulebookDraft) || "");
+ S.rulebookSaving = true;
+ S.rulebookMsg = "";
+ S.rulebookErr = "";
+ render();
+ try {
+   var res = await api("/rulebook", {
+     method: "PUT",
+     body: JSON.stringify({ title: title, content: content })
+   });
+   S.rulebook = res.rulebook || null;
+   S.rulebookTitle = (res.rulebook && res.rulebook.title) || title;
+   S.rulebookDraft = (res.rulebook && res.rulebook.content !== undefined) ? res.rulebook.content : content;
+   S.rulebookDirty = false;
+   S.rulebookMsg = "Rulebook saved to PostgreSQL (v" + ((res.rulebook && res.rulebook.version) || 1) + ") and active immediately for AI classification.";
+   toast("Rulebook saved");
+   await refreshActiveEvent();
+ } catch(err) {
+   S.rulebookErr = err.message || "Failed to save rulebook";
+   toast(S.rulebookErr);
+ } finally {
+   S.rulebookSaving = false;
+   render();
+ }
+}
+
+function loadStarterRulebookTemplate(){
+ var tpl = (S.rulebook && S.rulebook.defaultTemplate) || "";
+ if(!tpl){ toast("No starter template available for this event"); return; }
+ S.rulebookDraft = tpl;
+ S.rulebookDirty = true;
+ S.rulebookMsg = "";
+ S.rulebookErr = "";
+ render();
+ toast("Starter template loaded into editor — click Save Rulebook to persist.");
+}
+
+function discardRulebookChanges(){
+ S.rulebookTitle = (S.rulebook && S.rulebook.title) || "Event Rulebook";
+ S.rulebookDraft = (S.rulebook && S.rulebook.content) || "";
+ S.rulebookDirty = false;
+ S.rulebookMsg = "";
+ S.rulebookErr = "";
+ render();
+ toast("Reverted to last saved rulebook");
+}
+
+function S_RULEBOOK(){
+ var coord = isC();
+ var rb = S.rulebook || { title: S.rulebookTitle || "Event Rulebook", version: 1, updatedAt: null, updatedByName: null };
+ var updatedStr = rb.updatedAt ? new Date(rb.updatedAt).toLocaleString() : "Not customized yet";
+ var dis = (!coord || S.rulebookSaving) ? " disabled" : "";
+ return '<div class="row" style="justify-content:space-between;margin:0 0 8px"><h1 style="margin:0">Event Rulebook</h1><button class="b" onclick="S.rulebookDirty=false;loadCurrentScreenData(\'S_RULEBOOK\')">Reload saved</button></div>' +
+   how("Define official event rules, timings, eligibility, and AI instructions. Saved rulebooks persist in PostgreSQL and are immediately injected into the AI classifier for every incoming WhatsApp message.") +
+   '<div class="grid" style="margin-bottom:16px">' +
+     stat("Version", "v" + Number(rb.version || 1), S.rulebookDirty ? "unsaved edits in editor" : "persisted in PostgreSQL") +
+     stat("Last updated", rb.updatedByName ? esc(rb.updatedByName) : "Default", esc(updatedStr)) +
+   '</div>' +
+   (S.rulebookMsg ? '<div class="box tint g" style="box-shadow:none;margin-bottom:12px"><b>Saved:</b> ' + esc(S.rulebookMsg) + '</div>' : '') +
+   (S.rulebookErr ? '<div class="err" style="margin-bottom:12px">' + esc(S.rulebookErr) + '</div>' : '') +
+   '<div class="box">' +
+     '<div class="row" style="justify-content:space-between;margin-bottom:8px"><div class="h2" style="margin:0">Rulebook Editor</div>' + (coord ? '' : '<span class="chip">Read-only · Coordinators & Heads edit</span>') + '</div>' +
+     '<label class="fl">Rulebook title<input id="rb_title" value="' + esc(S.rulebookTitle || "Event Rulebook") + '"' + (coord ? '' : ' disabled') + ' oninput="S.rulebookTitle=this.value;S.rulebookDirty=true;S.rulebookMsg=\'\';S.rulebookErr=\'\';"></label>' +
+     '<label class="fl" style="margin-top:12px">Rulebook rules & AI knowledge base<textarea id="rb_content" style="min-height:280px;font-family:inherit;line-height:1.5" placeholder="Write official rules, schedule, fees, eligibility, prizes, and instructions for the AI assistant…"' + (coord ? '' : ' disabled') + ' oninput="S.rulebookDraft=this.value;S.rulebookDirty=true;S.rulebookMsg=\'\';S.rulebookErr=\'\';">' + esc(S.rulebookDraft || "") + '</textarea></label>' +
+     (coord
+       ? '<div class="row" style="margin-top:14px;justify-content:space-between">' +
+           '<div class="row" style="margin:0;gap:8px">' +
+             '<button class="b" onclick="loadStarterRulebookTemplate()">Load starter template</button>' +
+             (S.rulebookDirty ? '<button class="b" onclick="discardRulebookChanges()">Discard changes</button>' : '') +
+           '</div>' +
+           '<button class="p"' + dis + ' onclick="saveRulebook()">' + (S.rulebookSaving ? "Saving…" : "Save Rulebook") + '</button>' +
+         '</div>'
+       : '') +
+   '</div>';
 }
 
 async function refreshWhatsappDevices(){
@@ -3155,7 +3591,7 @@ function S18(){
 }
 
 /* ---------- shell ---------- */
-function sectionOf(v){return {S0:"Events",S2:"Overview",S3:"Contacts",S4:"Contacts",S5:"Contacts",S6:"Contacts",S_ALLOC:"Team & Allocation",S7:"Campaigns",S8:"Campaigns",S9:"Campaigns",S10:"Campaigns",S11:"Campaigns",S12:"Organise",S13:"Replies",S14:"Replies",S15:"Organise",S16:"Settings",S17:"Settings",S18:"Settings",S_PROFILE:"Account",S_FORCE_PW:"Security"}[v]||""}
+function sectionOf(v){return {S0:"Events",S2:"Overview",S3:"Contacts",S4:"Contacts",S5:"Contacts",S6:"Contacts",S_ALLOC:"Team & Allocation",S7:"Campaigns",S8:"Campaigns",S9:"Campaigns",S10:"Campaigns",S11:"Campaigns",S12:"Organise",S13:"Replies",S14:"Replies",S_RULEBOOK:"Replies",S15:"Organise",S16:"Settings",S17:"Settings",S18:"Settings",S_PROFILE:"Account",S_FORCE_PW:"Security"}[v]||""}
 function nav(){
  var ev=evById(ACTIVE);
  if(ME && ME.mustChangePassword){
@@ -3171,7 +3607,7 @@ function nav(){
      ["Overview",[["S2","Dashboard"]]],
      ["Contacts",contactItems],
      ["Campaigns",[["S7","All campaigns"],["S8","New campaign"]]],
-     ["Replies",[["S13","Inbox"],["S14","FAQ & auto-reply"]]],
+     ["Replies",[["S13","Inbox & Review"],["S14","FAQ & auto-reply"],["S_RULEBOOK","Rulebook"]]],
      ["Organise",[["S12","Groups"],["S15","Activity log"]]],
      ["Settings",[["S16","Event setup"],["S17","Team"],["S18","Channels & Sheets"],["S_PROFILE","Account & password"]]]
    ];
@@ -3183,7 +3619,7 @@ function nav(){
  '<div class="navfoot"><div class="me"><span class="av">'+esc(ME.name.split(" ").map(function(p){return p[0]}).join("").slice(0,2))+'</span><div><div class="mn1">'+esc(ME.name)+'</div><div class="small">'+esc(ME.role)+'</div></div></div><button class="so" onclick="signOut()">Sign out</button></div>';
 }
 function panelOverlay(){var r=S.cpanel?R(S.cpanel):null;return r?'<div class="scrim" onclick="closePanel()"></div><aside class="pn">'+panelHTML(r)+'</aside>':""}
-var SCREENS={S0:S0,S1:S1,S2:S2,S3:S3,S4:S4,S5:S5,S6:S6,S_ALLOC:S_ALLOC,S7:S7,S8:S8,S9:S9,S10:S10,S11:S11,S12:S12,S13:S13,S14:S14,S15:S15,S16:S16,S17:S17,S18:S18,S_PROFILE:S_PROFILE,S_FORCE_PW:S_FORCE_PW};
+var SCREENS={S0:S0,S1:S1,S2:S2,S3:S3,S4:S4,S5:S5,S6:S6,S_ALLOC:S_ALLOC,S7:S7,S8:S8,S9:S9,S10:S10,S11:S11,S12:S12,S13:S13,S14:S14,S_RULEBOOK:S_RULEBOOK,S15:S15,S16:S16,S17:S17,S18:S18,S_PROFILE:S_PROFILE,S_FORCE_PW:S_FORCE_PW};
 function render(){
  var m=$("main"),keep=m.scrollTop,inApp=!!(S.loggedIn&&ME);
  if(inApp&&ME.mustChangePassword) S.view="S_FORCE_PW";

@@ -30,6 +30,52 @@ const db = require("../db");
 const { AppError } = require("../middleware/errors");
 const { validate } = require("../middleware/validate");
 const { requireAuth, requireEvent, requireRole } = require("../middleware/auth");
+const aiBot = require("../services/aiWhatsappBot");
+
+const PARTICIPANT_STATUSES = [
+  "NOT_CONTACTED",
+  "PENDING",
+  "INTERESTED",
+  "NOT_INTERESTED",
+  "NEED_TIME_TO_DECIDE",
+];
+
+const STATUS_TO_INTENT = {
+  INTERESTED: "interested",
+  NOT_INTERESTED: "declined",
+  NEED_TIME_TO_DECIDE: "undecided",
+  PENDING: "question",
+  NOT_CONTACTED: null,
+};
+
+const INTENT_TO_STATUS = {
+  interested: "INTERESTED",
+  declined: "NOT_INTERESTED",
+  undecided: "PENDING",
+  question: "PENDING",
+};
+
+const rulebookBodySchema = z
+  .object({
+    title: z.string().trim().min(1).max(200).optional(),
+    content: z.string().max(100000).optional(),
+    rulebook: z.string().max(100000).optional(),
+    rules: z.string().max(100000).optional(),
+  })
+  .refine(
+    (d) => d.content !== undefined || d.rulebook !== undefined || d.rules !== undefined,
+    { message: "Rulebook content is required" }
+  );
+
+const resolveReviewSchema = z.object({
+  action: z.enum(["reply", "status", "dismiss"]).default("reply"),
+  replyText: z.string().trim().max(4000).optional().nullable(),
+  faqId: z.string().uuid().optional().nullable(),
+  status: z.enum(PARTICIPANT_STATUSES).optional(),
+  intent: z.enum(["interested", "question", "undecided", "declined"]).optional(),
+  note: z.string().trim().max(1000).optional().nullable(),
+  replyIds: z.array(z.string().uuid()).optional(),
+});
 
 
 const aiClassifySchema = z.object({
@@ -110,7 +156,7 @@ router.post(
       const { intent, confidence, topic, suggestedFaqId, reasoning } = req.body;
 
       const replyRes = await db.query(
-        `SELECT r.id, r.event_id, r.contact_id, c.name AS contact_name
+        `SELECT r.id, r.event_id, r.contact_id, r.body, c.name AS contact_name, c.phone, c.response_status
          FROM orca.inbound_replies r
          JOIN orca.contacts c ON c.id = r.contact_id
          WHERE r.id = $1`,
@@ -122,22 +168,26 @@ router.post(
       const reply = replyRes.rows[0];
 
       const result = await db.withTransaction(async (client) => {
+        const reviewStatus = intent === "undecided" ? "pending" : "resolved";
         // 1. Insert AI classification (Trigger trg_rc_apply updates contacts.intent / do_not_contact)
         await client.query(
           `INSERT INTO orca.reply_classifications
-           (reply_id, intent, confidence, source, topic, model_version)
-           VALUES ($1, $2, $3, 'orca', $4, 'ai-team-service')`,
-          [replyId, intent, confidence, topic || null]
+           (reply_id, intent, confidence, source, topic, model_version, latest_reply, category, review_status)
+           VALUES ($1, $2, $3, 'orca', $4, 'ai-team-service', $5, $6, $7)`,
+          [replyId, intent, confidence, topic || null, reply.body || "", String(intent || "undecided").toUpperCase(), reviewStatus]
         );
+
+        const nextStatus = INTENT_TO_STATUS[intent] || (intent === "opted_out" ? "NOT_INTERESTED" : "PENDING");
+        const snippet = String(reply.body || "").trim().slice(0, 80);
 
         // 2. Activity log update
         await client.query(
-          `INSERT INTO orca.activity_log (event_id, contact_id, actor_label, kind, detail)
-           VALUES ($1, $2, 'System', 'reply', $3)`,
+          `INSERT INTO orca.activity_log (event_id, contact_id, actor_label, kind, event_type, detail)
+           VALUES ($1, $2, 'AI Classifier', 'reply', 'Inbound Reply', $3)`,
           [
             reply.event_id,
             reply.contact_id,
-            `${reply.contact_name} · ${intent} (${confidence}% sure)${reasoning ? ` · ${reasoning}` : ""}`,
+            `${reply.contact_name}${reply.phone ? ` (${reply.phone})` : ""}: “${snippet}” · Classified as ${intent} (${confidence}% sure) · Status: ${reply.response_status || "NOT_CONTACTED"} -> ${nextStatus}${reasoning ? ` · ${reasoning}` : ""}`,
           ]
         );
 
@@ -201,7 +251,7 @@ router.patch(
       const isCoord = req.event.isAdmin;
 
       const contactRes = await db.query(
-        "SELECT id, owner_id, name, is_opted_out FROM orca.contacts WHERE id = $1 AND event_id = $2 AND personal_data_deleted_at IS NULL",
+        "SELECT id, owner_id, name, phone, response_status, is_opted_out FROM orca.contacts WHERE id = $1 AND event_id = $2 AND personal_data_deleted_at IS NULL",
         [contactId, req.event.id]
       );
       if (contactRes.rows.length === 0) {
@@ -220,20 +270,25 @@ router.patch(
         [contactId]
       );
 
-      const intentToResponseStatus = {
-        interested: "INTERESTED",
-        declined: "NOT_INTERESTED",
-        undecided: "NEED_TIME_TO_DECIDE",
-        question: "PENDING",
-      };
-      const nextResponseStatus = intentToResponseStatus[intent] || "PENDING";
+      const nextResponseStatus = INTENT_TO_STATUS[intent] || "PENDING";
+      const prevStatus = contact.response_status || "NOT_CONTACTED";
+      const actorRole = String(req.event.role || req.user.role || "member").toUpperCase();
 
       await db.withTransaction(async (client) => {
+        await client.query(
+          `UPDATE orca.reply_classifications rc
+           SET review_status = 'resolved', resolved_by = $2, resolved_at = now(),
+               resolution_note = COALESCE(resolution_note, 'Resolved via status change')
+           FROM orca.inbound_replies ir
+           WHERE rc.reply_id = ir.id AND ir.contact_id = $1 AND rc.review_status = 'pending'`,
+          [contactId, req.user.id]
+        );
+
         if (replyRes.rows.length > 0) {
           await client.query(
             `INSERT INTO orca.reply_classifications
-             (reply_id, intent, confidence, source, topic, classified_by)
-             VALUES ($1, $2, 100, 'manual', $3, $4)`,
+             (reply_id, intent, confidence, source, topic, classified_by, review_status, resolved_by, resolved_at)
+             VALUES ($1, $2, 100, 'manual', $3, $4, 'resolved', $4, now())`,
             [replyRes.rows[0].id, intent, topic || null, req.user.id]
           );
         } else {
@@ -249,9 +304,15 @@ router.patch(
         }
 
         await client.query(
-          `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, detail)
-           VALUES ($1, $2, $3, $4, 'status', $5)`,
-          [req.event.id, contactId, req.user.id, req.user.name, `'${contact.name}' moved to ${intent}`]
+          `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, event_type, detail)
+           VALUES ($1, $2, $3, $4, 'status', 'Status Changed', $5)`,
+          [
+            req.event.id,
+            contactId,
+            req.user.id,
+            `${req.user.name} (${actorRole})`,
+            `${contact.name}${contact.phone ? ` (${contact.phone})` : ""}: ${prevStatus} -> ${nextResponseStatus} (${intent})`,
+          ]
         );
       });
 
@@ -283,11 +344,11 @@ router.patch(
       const isCoord = req.event.isAdmin;
 
       const queryStr = isCoord
-        ? `SELECT r.id, r.contact_id, c.name AS contact_name
+        ? `SELECT r.id, r.contact_id, r.body, c.name AS contact_name, c.phone
            FROM orca.inbound_replies r
            JOIN orca.contacts c ON c.id = r.contact_id
            WHERE r.id = $1 AND r.event_id = $2`
-        : `SELECT r.id, r.contact_id, c.name AS contact_name
+        : `SELECT r.id, r.contact_id, r.body, c.name AS contact_name, c.phone
            FROM orca.inbound_replies r
            JOIN orca.contacts c ON c.id = r.contact_id
            WHERE r.id = $1 AND r.event_id = $2 AND c.owner_id = $3`;
@@ -298,19 +359,36 @@ router.patch(
         throw new AppError(404, "REPLY_NOT_FOUND", "Reply not found or not owned by you");
       }
       const reply = replyRes.rows[0];
+      const nextResponseStatus = INTENT_TO_STATUS[intent] || "PENDING";
+      const actorRole = String(req.event.role || req.user.role || "member").toUpperCase();
 
       await db.withTransaction(async (client) => {
         await client.query(
+          `UPDATE orca.reply_classifications rc
+           SET review_status = 'resolved', resolved_by = $2, resolved_at = now(),
+               resolution_note = COALESCE(resolution_note, 'Resolved via manual classification')
+           FROM orca.inbound_replies ir
+           WHERE rc.reply_id = ir.id AND ir.contact_id = $1 AND rc.review_status = 'pending'`,
+          [reply.contact_id, req.user.id]
+        );
+
+        await client.query(
           `INSERT INTO orca.reply_classifications
-           (reply_id, intent, confidence, source, topic, classified_by)
-           VALUES ($1, $2, 100, 'manual', $3, $4)`,
+           (reply_id, intent, confidence, source, topic, classified_by, review_status, resolved_by, resolved_at)
+           VALUES ($1, $2, 100, 'manual', $3, $4, 'resolved', $4, now())`,
           [replyId, intent, topic || null, req.user.id]
         );
 
         await client.query(
-          `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, detail)
-           VALUES ($1, $2, $3, $4, 'status', $5)`,
-          [req.event.id, reply.contact_id, req.user.id, req.user.name, `'${reply.contact_name}' moved to ${intent}`]
+          `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, event_type, detail)
+           VALUES ($1, $2, $3, $4, 'status', 'Status Changed', $5)`,
+          [
+            req.event.id,
+            reply.contact_id,
+            req.user.id,
+            `${req.user.name} (${actorRole})`,
+            `${reply.contact_name}${reply.phone ? ` (${reply.phone})` : ""} manually classified as ${intent} (${nextResponseStatus})`,
+          ]
         );
       });
 
@@ -709,13 +787,26 @@ router.post(
         );
 
         await client.query(
-          `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, detail)
-           VALUES ($1, $2, $3, 'reply', $4)`,
+          `UPDATE orca.reply_classifications rc
+           SET review_status = 'resolved', resolved_by = $2, resolved_at = now(),
+               reply_sent = true,
+               resolution_note = COALESCE(resolution_note, 'Reply queued')
+           FROM orca.inbound_replies ir
+           WHERE rc.reply_id = ir.id AND ir.contact_id = $1 AND rc.review_status = 'pending'`,
+          [replyRes.rows[0].contact_id, req.user.id]
+        );
+
+        const snippet = finalAnswerText.length > 80 ? `${finalAnswerText.slice(0, 77)}...` : finalAnswerText;
+        const actorRole = String(req.event.role || req.user.role || "member").toUpperCase();
+        await client.query(
+          `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, event_type, detail)
+           VALUES ($1, $2, $3, $4, 'reply_sent', 'Reply Queued', $5)`,
           [
             req.event.id,
+            replyRes.rows[0].contact_id,
             req.user.id,
-            req.user.name,
-            `${replyRes.rows[0].contact_name} reply queued for WhatsApp delivery`,
+            `${req.user.name} (${actorRole})`,
+            `Queued WhatsApp reply to ${replyRes.rows[0].contact_name}${replyRes.rows[0].phone ? ` (${replyRes.rows[0].phone})` : ""}: “${snippet}”`,
           ]
         );
 
@@ -733,5 +824,422 @@ router.post(
     }
   }
 );
+
+/**
+ * GET /api/human-review
+ * Returns all contacts with unresolved pending HUMAN_REVIEW / API_FAILURE / UNDECIDED messages,
+ * preserving EVERY consecutive pending message in chronological ascending order plus full conversation thread.
+ */
+router.get("/human-review", requireAuth, requireEvent, async (req, res, next) => {
+  try {
+    const isAdmin = req.event.isAdmin;
+    const ownerClause = isAdmin ? "" : "AND c.owner_id = $2";
+    const params = isAdmin ? [req.event.id] : [req.event.id, req.user.id];
+
+    const pendingRes = await db.query(
+      `SELECT ir.id AS reply_id, ir.contact_id, ir.body, ir.channel, ir.received_at,
+              ir.attachment_id IS NOT NULL AS has_attachment,
+              rc.id AS classification_id, rc.intent, rc.confidence, rc.category,
+              rc.draft_reply, rc.review_status, rc.created_at AS classified_at,
+              c.name AS contact_name, c.college, c.phone, c.intent::text AS contact_intent,
+              c.response_status::text AS response_status, c.contact_category, c.is_opted_out,
+              u.name AS owner_name
+       FROM orca.inbound_replies ir
+       JOIN orca.contacts c ON c.id = ir.contact_id
+       LEFT JOIN orca.users u ON u.id = c.owner_id
+       JOIN LATERAL (
+         SELECT id, intent, confidence, category, draft_reply, review_status, created_at
+         FROM orca.reply_classifications
+         WHERE reply_id = ir.id
+         ORDER BY created_at DESC
+         LIMIT 1
+       ) rc ON true
+       WHERE ir.event_id = $1
+         AND c.personal_data_deleted_at IS NULL
+         AND rc.review_status = 'pending'
+         ${ownerClause}
+       ORDER BY c.id, ir.received_at ASC, ir.id ASC`,
+      params
+    );
+
+    const contactMap = new Map();
+    for (const row of pendingRes.rows) {
+      let item = contactMap.get(row.contact_id);
+      if (!item) {
+        item = {
+          contactId: row.contact_id,
+          name: row.contact_name,
+          college: row.college || "",
+          phone: row.phone || "",
+          ownerName: row.owner_name || "Unassigned",
+          intent: row.contact_intent || "undecided",
+          responseStatus: row.response_status || "PENDING",
+          contactCategory: row.contact_category || "UNDECIDED",
+          isOptedOut: Boolean(row.is_opted_out),
+          pendingMessages: [],
+          thread: [],
+          pendingCount: 0,
+          latestReplyId: row.reply_id,
+          latestReceivedAt: row.received_at,
+        };
+        contactMap.set(row.contact_id, item);
+      }
+      item.pendingMessages.push({
+        replyId: row.reply_id,
+        classificationId: row.classification_id,
+        body: row.body,
+        channel: row.channel,
+        hasAttachment: Boolean(row.has_attachment),
+        receivedAt: row.received_at,
+        category: row.category || String(row.intent || "HUMAN_REVIEW").toUpperCase(),
+        intent: row.intent,
+        confidence: row.confidence,
+        draftReply: row.draft_reply || "",
+        reviewStatus: row.review_status,
+      });
+      item.pendingCount = item.pendingMessages.length;
+      item.latestReplyId = row.reply_id;
+      item.latestReceivedAt = row.received_at;
+    }
+
+    const contactIds = Array.from(contactMap.keys());
+    if (contactIds.length) {
+      const threadRes = await db.query(
+        `SELECT 'outbound_campaign' AS kind, cm.contact_id,
+                COALESCE(ca.body_template, ca.name) AS body,
+                COALESCE(cm.sent_at, cm.queued_at) AS ts,
+                cm.status::text AS delivery_status, NULL::text AS category, NULL::int AS confidence,
+                NULL::uuid AS reply_id, 'Campaign' AS sender_label
+         FROM orca.campaign_messages cm
+         JOIN orca.campaigns ca ON ca.id = cm.campaign_id
+         WHERE cm.contact_id = ANY($1::uuid[])
+         UNION ALL
+         SELECT 'inbound' AS kind, ir.contact_id, ir.body, ir.received_at AS ts,
+                NULL::text AS delivery_status, rc.category, rc.confidence,
+                ir.id AS reply_id, 'Participant' AS sender_label
+         FROM orca.inbound_replies ir
+         LEFT JOIN LATERAL (
+           SELECT category, confidence
+           FROM orca.reply_classifications
+           WHERE reply_id = ir.id
+           ORDER BY created_at DESC LIMIT 1
+         ) rc ON true
+         WHERE ir.contact_id = ANY($1::uuid[])
+         UNION ALL
+         SELECT 'outbound_reply' AS kind, ir.contact_id, ra.body,
+                COALESCE(ra.sent_at, ir.received_at) AS ts,
+                ra.status::text AS delivery_status, NULL::text AS category, NULL::int AS confidence,
+                ra.reply_id, COALESCE(u.name, CASE WHEN ra.was_auto THEN 'AI Auto-Reply' ELSE 'Team' END) AS sender_label
+         FROM orca.reply_answers ra
+         JOIN orca.inbound_replies ir ON ir.id = ra.reply_id
+         LEFT JOIN orca.users u ON u.id = ra.answered_by
+         WHERE ir.contact_id = ANY($1::uuid[])
+         ORDER BY ts ASC`,
+        [contactIds]
+      );
+      for (const msg of threadRes.rows) {
+        const entry = contactMap.get(msg.contact_id);
+        if (entry) {
+          entry.thread.push({
+            kind: msg.kind,
+            replyId: msg.reply_id,
+            body: msg.body,
+            timestamp: msg.ts,
+            deliveryStatus: msg.delivery_status,
+            category: msg.category,
+            confidence: msg.confidence,
+            senderLabel: msg.sender_label,
+          });
+        }
+      }
+    }
+
+    const items = Array.from(contactMap.values()).sort(
+      (a, b) => new Date(b.latestReceivedAt) - new Date(a.latestReceivedAt)
+    );
+
+    return res.status(200).json({
+      totalThreads: items.length,
+      totalPendingMessages: items.reduce((sum, x) => sum + x.pendingCount, 0),
+      items,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /api/human-review/:contactId/resolve
+ * Resolves or dismisses all (or selected) pending human review messages for a contact.
+ * Optionally updates participant status/intent and/or queues a WhatsApp reply.
+ */
+router.post(
+  "/human-review/:contactId/resolve",
+  requireAuth,
+  requireEvent,
+  validate({ body: resolveReviewSchema }),
+  async (req, res, next) => {
+    try {
+      const { contactId } = req.params;
+      const { action, replyText, faqId, status, intent, note, replyIds } = req.body;
+      const isCoord = req.event.isAdmin;
+
+      const cRes = await db.query(
+        `SELECT id, owner_id, name, phone, response_status::text AS response_status, intent::text AS intent, is_opted_out
+         FROM orca.contacts
+         WHERE id = $1 AND event_id = $2 AND personal_data_deleted_at IS NULL`,
+        [contactId, req.event.id]
+      );
+      if (!cRes.rows.length) {
+        throw new AppError(404, "CONTACT_NOT_FOUND", "Contact not found");
+      }
+      const contact = cRes.rows[0];
+      if (!isCoord && contact.owner_id !== req.user.id) {
+        throw new AppError(403, "FORBIDDEN", "You can only resolve reviews for your own contacts");
+      }
+
+      const actorRole = String(req.event.role || req.user.role || "member").toUpperCase();
+      const actorLabel = `${req.user.name} (${actorRole})`;
+      const targetReviewState = action === "dismiss" ? "dismissed" : "resolved";
+
+      const result = await db.withTransaction(async (client) => {
+        const pendingRes = await client.query(
+          `SELECT ir.id AS reply_id
+           FROM orca.inbound_replies ir
+           JOIN orca.reply_classifications rc ON rc.reply_id = ir.id
+           WHERE ir.contact_id = $1 AND ir.event_id = $2 AND rc.review_status = 'pending'
+             AND ($3::uuid[] IS NULL OR ir.id = ANY($3::uuid[]))
+           ORDER BY ir.received_at DESC`,
+          [contactId, req.event.id, Array.isArray(replyIds) && replyIds.length ? replyIds : null]
+        );
+
+        const updRes = await client.query(
+          `UPDATE orca.reply_classifications rc
+           SET review_status = $1,
+               resolved_by = $2,
+               resolved_at = now(),
+               resolution_note = COALESCE($3, resolution_note),
+               reply_sent = CASE WHEN $4::boolean THEN true ELSE reply_sent END
+           FROM orca.inbound_replies ir
+           WHERE rc.reply_id = ir.id
+             AND ir.contact_id = $5
+             AND ir.event_id = $6
+             AND rc.review_status = 'pending'
+             AND ($7::uuid[] IS NULL OR ir.id = ANY($7::uuid[]))
+           RETURNING rc.id`,
+          [
+            targetReviewState,
+            req.user.id,
+            note || (action === "dismiss" ? "Dismissed in Human Review" : "Resolved in Human Review"),
+            Boolean(replyText),
+            contactId,
+            req.event.id,
+            Array.isArray(replyIds) && replyIds.length ? replyIds : null,
+          ]
+        );
+
+        let nextStatus = status || (intent ? INTENT_TO_STATUS[intent] : null);
+        let nextIntent = intent || (status ? STATUS_TO_INTENT[status] : undefined);
+
+        if (nextStatus) {
+          if (contact.is_opted_out && nextStatus !== "NOT_INTERESTED") {
+            throw new AppError(400, "OPTED_OUT_CONTACT", "Reverse opt-out before changing this participant's status");
+          }
+          await client.query(
+            `UPDATE orca.contacts
+             SET response_status = $1::orca.participant_status,
+                 intent = COALESCE($2::orca.intent, intent),
+                 intent_source = CASE WHEN $2::orca.intent IS NOT NULL THEN 'manual'::orca.intent_source ELSE intent_source END,
+                 intent_confidence = CASE WHEN $2::orca.intent IS NOT NULL THEN 100 ELSE intent_confidence END
+             WHERE id = $3`,
+            [nextStatus, nextIntent !== undefined ? nextIntent : null, contactId]
+          );
+        }
+
+        let answerRow = null;
+        if (replyText) {
+          if (contact.is_opted_out) {
+            throw new AppError(400, "OPTED_OUT_CONTACT", "Cannot reply to an opted-out contact");
+          }
+          let latestReplyId = pendingRes.rows[0]?.reply_id;
+          if (!latestReplyId) {
+            const anyReply = await client.query(
+              "SELECT id FROM orca.inbound_replies WHERE contact_id = $1 AND event_id = $2 ORDER BY received_at DESC LIMIT 1",
+              [contactId, req.event.id]
+            );
+            latestReplyId = anyReply.rows[0]?.id;
+          }
+          if (!latestReplyId) {
+            throw new AppError(400, "NO_INBOUND_REPLY", "No inbound message found for this contact to reply to");
+          }
+
+          let finalReplyBody = replyText;
+          if (faqId) {
+            const faqRes = await client.query(
+              "SELECT answer FROM orca.faqs WHERE id = $1 AND event_id = $2 AND status = 'approved' FOR SHARE",
+              [faqId, req.event.id]
+            );
+            if (!faqRes.rows.length) {
+              throw new AppError(400, "FAQ_NOT_APPROVED", "The selected FAQ is not approved for this event");
+            }
+            finalReplyBody = faqRes.rows[0].answer;
+          }
+
+          const ansIns = await client.query(
+            `INSERT INTO orca.reply_answers (reply_id, answered_by, faq_id, body, was_auto, status, sent_at)
+             VALUES ($1, $2, $3, $4, false, 'queued', NULL)
+             RETURNING id, body, status`,
+            [latestReplyId, req.user.id, faqId || null, finalReplyBody]
+          );
+          answerRow = ansIns.rows[0];
+        }
+
+        const prevStatus = contact.response_status || "NOT_CONTACTED";
+        const resolvedStatus = nextStatus || prevStatus;
+        const details = [
+          `${contact.name}${contact.phone ? ` (${contact.phone})` : ""}`,
+          action === "dismiss" ? "Human Review dismissed" : "Human Review resolved",
+          `${updRes.rowCount} message(s)`,
+          prevStatus !== resolvedStatus ? `Status: ${prevStatus} -> ${resolvedStatus}` : null,
+          answerRow ? `Reply queued: “${answerRow.body.slice(0, 60)}${answerRow.body.length > 60 ? "..." : ""}”` : null,
+          note ? `Note: ${note}` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
+        await client.query(
+          `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, event_type, detail)
+           VALUES ($1, $2, $3, $4, 'human_review', $5, $6)`,
+          [
+            req.event.id,
+            contactId,
+            req.user.id,
+            actorLabel,
+            action === "dismiss" ? "Human Review Dismissed" : "Human Review Resolved",
+            details,
+          ]
+        );
+
+        return {
+          resolvedCount: updRes.rowCount,
+          responseStatus: resolvedStatus,
+          answer: answerRow,
+        };
+      });
+
+      return res.status(200).json({ ok: true, contactId, ...result });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/**
+ * Event Rulebook Editor Routes:
+ * - GET  /api/rulebook          & /api/events/rulebook
+ * - PUT  /api/rulebook          & /api/events/rulebook
+ * - POST /api/rulebook          & /api/events/rulebook
+ */
+async function getRulebookHandler(req, res, next) {
+  try {
+    const r = await db.query(
+      `SELECT e.id, e.name, e.rulebook_title, e.rulebook_content, e.rulebook_version,
+              e.rulebook_updated_at, e.rulebook_updated_by, u.name AS updated_by_name
+       FROM orca.events e
+       LEFT JOIN orca.users u ON u.id = e.rulebook_updated_by
+       WHERE e.id = $1`,
+      [req.event.id]
+    );
+    if (!r.rows.length) {
+      throw new AppError(404, "EVENT_NOT_FOUND", "Event not found");
+    }
+    const row = r.rows[0];
+    const promptCfg = aiBot.loadEventPromptConfig(row.name, [], "");
+    return res.status(200).json({
+      rulebook: {
+        eventId: row.id,
+        eventName: row.name,
+        title: row.rulebook_title || "Event Rulebook",
+        content: row.rulebook_content !== null && row.rulebook_content !== undefined ? row.rulebook_content : "",
+        defaultTemplate: promptCfg.faqText || "",
+        version: Number(row.rulebook_version || 1),
+        updatedAt: row.rulebook_updated_at,
+        updatedBy: row.rulebook_updated_by,
+        updatedByName: row.updated_by_name || null,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function saveRulebookHandler(req, res, next) {
+  try {
+    const rawContent =
+      req.body.content !== undefined
+        ? req.body.content
+        : req.body.rulebook !== undefined
+        ? req.body.rulebook
+        : req.body.rules;
+    const content = String(rawContent || "");
+    const title = req.body.title ? String(req.body.title).trim() : undefined;
+    const actorRole = String(req.event.role || req.user.role || "coordinator").toUpperCase();
+
+    const saved = await db.withTransaction(async (client) => {
+      const upd = await client.query(
+        `UPDATE orca.events
+         SET rulebook_content = $1,
+             rulebook_title = COALESCE($2, rulebook_title),
+             rulebook_version = COALESCE(rulebook_version, 1) + 1,
+             rulebook_updated_at = now(),
+             rulebook_updated_by = $3,
+             updated_at = now()
+         WHERE id = $4
+         RETURNING id, name, rulebook_title, rulebook_content, rulebook_version, rulebook_updated_at, rulebook_updated_by`,
+        [content, title || null, req.user.id, req.event.id]
+      );
+      if (!upd.rows.length) {
+        throw new AppError(404, "EVENT_NOT_FOUND", "Event not found");
+      }
+      const ev = upd.rows[0];
+
+      await client.query(
+        `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, event_type, detail)
+         VALUES ($1, $2, $3, 'rulebook', 'Rulebook Updated', $4)`,
+        [
+          req.event.id,
+          req.user.id,
+          `${req.user.name} (${actorRole})`,
+          `Updated “${ev.rulebook_title}” for ${ev.name} (v${ev.rulebook_version} · ${content.length} chars)`,
+        ]
+      );
+
+      return ev;
+    });
+
+    return res.status(200).json({
+      ok: true,
+      rulebook: {
+        eventId: saved.id,
+        eventName: saved.name,
+        title: saved.rulebook_title || "Event Rulebook",
+        content: saved.rulebook_content || "",
+        version: Number(saved.rulebook_version),
+        updatedAt: saved.rulebook_updated_at,
+        updatedBy: saved.rulebook_updated_by,
+        updatedByName: req.user.name,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+router.get("/rulebook", requireAuth, requireEvent, getRulebookHandler);
+router.get("/events/rulebook", requireAuth, requireEvent, getRulebookHandler);
+router.put("/rulebook", requireAuth, requireEvent, requireRole("coordinator"), validate({ body: rulebookBodySchema }), saveRulebookHandler);
+router.post("/rulebook", requireAuth, requireEvent, requireRole("coordinator"), validate({ body: rulebookBodySchema }), saveRulebookHandler);
+router.put("/events/rulebook", requireAuth, requireEvent, requireRole("coordinator"), validate({ body: rulebookBodySchema }), saveRulebookHandler);
+router.post("/events/rulebook", requireAuth, requireEvent, requireRole("coordinator"), validate({ body: rulebookBodySchema }), saveRulebookHandler);
 
 module.exports = router;

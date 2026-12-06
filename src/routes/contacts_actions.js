@@ -455,6 +455,8 @@ router.patch(
       }
 
       const mappedIntent = STATUS_TO_INTENT[status];
+      const prevStatus = contact.response_status || "NOT_CONTACTED";
+      const actorRole = String(req.event.role || req.user.role || "member").toUpperCase();
 
       await db.withTransaction(async (client) => {
         await client.query(
@@ -469,9 +471,24 @@ router.patch(
         );
 
         await client.query(
-          `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, detail)
-           VALUES ($1, $2, $3, $4, 'status', $5)`,
-          [req.event.id, contactId, req.user.id, req.user.name, `${contact.name} status set to ${status}`]
+          `UPDATE orca.reply_classifications rc
+           SET review_status = 'resolved', resolved_by = $2, resolved_at = now(),
+               resolution_note = COALESCE(resolution_note, 'Resolved via status update')
+           FROM orca.inbound_replies ir
+           WHERE rc.reply_id = ir.id AND ir.contact_id = $1 AND rc.review_status = 'pending'`,
+          [contactId, req.user.id]
+        );
+
+        await client.query(
+          `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, event_type, detail)
+           VALUES ($1, $2, $3, $4, 'status', 'Status Changed', $5)`,
+          [
+            req.event.id,
+            contactId,
+            req.user.id,
+            `${req.user.name} (${actorRole})`,
+            `${contact.name}${contact.phone ? ` (${contact.phone})` : ""}: ${prevStatus} -> ${status}${notes ? ` · Note: ${notes}` : ""}`,
+          ]
         );
       });
 

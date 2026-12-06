@@ -405,16 +405,49 @@ router.get("/inbox", requireAuth, requireEvent, async (req, res, next) => {
     let queryStr = `
       SELECT i.reply_id, i.contact_id, i.name, i.college, i.channel, i.body, i.has_attachment, i.received_at,
              i.intent, i.intent_confidence, i.is_opted_out, i.answered, i.inbox_tab,
-             rc.category, rc.draft_reply, rc.reply_sent,
-             (SELECT ra.body FROM orca.reply_answers ra WHERE ra.reply_id = i.reply_id AND ra.status IN ('sent','delivered','read') ORDER BY ra.sent_at DESC LIMIT 1) AS last_answer
+             c.phone, c.response_status::text AS response_status, c.contact_category,
+             COALESCE(u.name, 'Unassigned') AS owner_name,
+             rc.category, rc.draft_reply, rc.reply_sent, COALESCE(rc.review_status, 'resolved') AS review_status,
+             (SELECT ra.body FROM orca.reply_answers ra WHERE ra.reply_id = i.reply_id AND ra.status IN ('sent','delivered','read','queued') ORDER BY ra.sent_at DESC NULLS LAST LIMIT 1) AS last_answer,
+             COALESCE(pm.pending_messages, '[]'::json) AS pending_messages,
+             COALESCE(pm.pending_count, 0)::int AS pending_review_count
       FROM orca.inbox i
+      JOIN orca.contacts c ON c.id = i.contact_id
+      LEFT JOIN orca.users u ON u.id = c.owner_id
       LEFT JOIN LATERAL (
-        SELECT category, draft_reply, reply_sent
+        SELECT category, draft_reply, reply_sent, review_status
         FROM orca.reply_classifications
         WHERE reply_id = i.reply_id
         ORDER BY created_at DESC
         LIMIT 1
       ) rc ON true
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::int AS pending_count,
+               json_agg(
+                 json_build_object(
+                   'replyId', ir2.id,
+                   'body', ir2.body,
+                   'receivedAt', ir2.received_at,
+                   'category', COALESCE(rc2.category, UPPER(COALESCE(rc2.intent::text, 'HUMAN_REVIEW'))),
+                   'intent', rc2.intent,
+                   'confidence', rc2.confidence,
+                   'draftReply', COALESCE(rc2.draft_reply, ''),
+                   'reviewStatus', rc2.review_status
+                 )
+                 ORDER BY ir2.received_at ASC, ir2.id ASC
+               ) AS pending_messages
+        FROM orca.inbound_replies ir2
+        JOIN LATERAL (
+          SELECT intent, confidence, category, draft_reply, review_status
+          FROM orca.reply_classifications
+          WHERE reply_id = ir2.id
+          ORDER BY created_at DESC
+          LIMIT 1
+        ) rc2 ON true
+        WHERE ir2.contact_id = i.contact_id
+          AND ir2.event_id = i.event_id
+          AND rc2.review_status = 'pending'
+      ) pm ON true
       WHERE i.event_id = $1
     `;
     const params = [req.event.id];
@@ -424,7 +457,9 @@ router.get("/inbox", requireAuth, requireEvent, async (req, res, next) => {
       queryStr += ` AND i.owner_id = $${params.length}`;
     }
 
-    if (tab !== "All") {
+    if (tab === "Needs review") {
+      queryStr += ` AND (i.inbox_tab = 'Needs review' OR COALESCE(pm.pending_count, 0) > 0)`;
+    } else if (tab !== "All") {
       params.push(tab);
       queryStr += ` AND i.inbox_tab = $${params.length}`;
     }
@@ -432,7 +467,66 @@ router.get("/inbox", requireAuth, requireEvent, async (req, res, next) => {
     queryStr += " ORDER BY i.received_at DESC";
 
     const { rows } = await db.query(queryStr, params);
-    return res.status(200).json({ tab, replies: rows });
+
+    // Attach chronological full thread per contact for rich UI context
+    const contactIds = rows.map((r) => r.contact_id);
+    const threadMap = new Map();
+    if (contactIds.length) {
+      const threadRes = await db.query(
+        `SELECT 'outbound_campaign' AS kind, cm.contact_id,
+                COALESCE(ca.body_template, ca.name) AS body,
+                COALESCE(cm.sent_at, cm.queued_at) AS ts,
+                cm.status::text AS delivery_status, NULL::text AS category, NULL::int AS confidence,
+                NULL::uuid AS reply_id, 'Campaign' AS sender_label
+         FROM orca.campaign_messages cm
+         JOIN orca.campaigns ca ON ca.id = cm.campaign_id
+         WHERE cm.contact_id = ANY($1::uuid[])
+         UNION ALL
+         SELECT 'inbound' AS kind, ir.contact_id, ir.body, ir.received_at AS ts,
+                NULL::text AS delivery_status, rc.category, rc.confidence,
+                ir.id AS reply_id, 'Participant' AS sender_label
+         FROM orca.inbound_replies ir
+         LEFT JOIN LATERAL (
+           SELECT category, confidence
+           FROM orca.reply_classifications
+           WHERE reply_id = ir.id
+           ORDER BY created_at DESC LIMIT 1
+         ) rc ON true
+         WHERE ir.contact_id = ANY($1::uuid[])
+         UNION ALL
+         SELECT 'outbound_reply' AS kind, ir.contact_id, ra.body,
+                COALESCE(ra.sent_at, ir.received_at) AS ts,
+                ra.status::text AS delivery_status, NULL::text AS category, NULL::int AS confidence,
+                ra.reply_id, COALESCE(u.name, CASE WHEN ra.was_auto THEN 'AI Auto-Reply' ELSE 'Team' END) AS sender_label
+         FROM orca.reply_answers ra
+         JOIN orca.inbound_replies ir ON ir.id = ra.reply_id
+         LEFT JOIN orca.users u ON u.id = ra.answered_by
+         WHERE ir.contact_id = ANY($1::uuid[])
+         ORDER BY ts ASC`,
+        [contactIds]
+      );
+      for (const msg of threadRes.rows) {
+        if (!threadMap.has(msg.contact_id)) threadMap.set(msg.contact_id, []);
+        threadMap.get(msg.contact_id).push({
+          kind: msg.kind,
+          replyId: msg.reply_id,
+          body: msg.body,
+          timestamp: msg.ts,
+          deliveryStatus: msg.delivery_status,
+          category: msg.category,
+          confidence: msg.confidence,
+          senderLabel: msg.sender_label,
+        });
+      }
+    }
+
+    const enriched = rows.map((r) => ({
+      ...r,
+      pending_messages: Array.isArray(r.pending_messages) ? r.pending_messages : [],
+      thread: threadMap.get(r.contact_id) || [],
+    }));
+
+    return res.status(200).json({ tab, replies: enriched });
   } catch (err) {
     next(err);
   }
@@ -447,28 +541,60 @@ router.get("/activity-log", requireAuth, requireEvent, async (req, res, next) =>
     const category = req.query.category || "All";
 
     let queryStr = `
-      SELECT id, contact_id, actor_id, actor_label, kind, detail, created_at
-      FROM orca.activity_log
-      WHERE event_id = $1
+      SELECT a.id, a.contact_id, c.name AS contact_name, c.phone AS contact_phone,
+             a.actor_id,
+             COALESCE(NULLIF(btrim(a.actor_label), ''), u.name, 'System') AS actor_label,
+             u.name AS actor_name, u.role::text AS actor_role,
+             a.kind::text AS kind,
+             COALESCE(
+               NULLIF(btrim(a.event_type), ''),
+               CASE a.kind::text
+                 WHEN 'send' THEN 'Campaign Sent'
+                 WHEN 'retry' THEN 'Delivery Retried'
+                 WHEN 'reply' THEN 'Inbound Reply'
+                 WHEN 'reply_sent' THEN 'Reply Sent'
+                 WHEN 'opt_out' THEN 'Contact Opted Out'
+                 WHEN 'opt_out_reversed' THEN 'Opt-out Reversed'
+                 WHEN 'status' THEN 'Status Changed'
+                 WHEN 'human_review' THEN 'Human Review Resolved'
+                 WHEN 'rulebook' THEN 'Rulebook Updated'
+                 WHEN 'group' THEN 'Group Updated'
+                 WHEN 'exclude' THEN 'Exclusion Changed'
+                 WHEN 'export' THEN 'Contacts Exported'
+                 WHEN 'faq' THEN 'FAQ Updated'
+                 WHEN 'import' THEN 'Contacts Imported'
+                 WHEN 'delete_data' THEN 'Personal Data Erased'
+                 WHEN 'allocation' THEN 'Participant Assigned'
+                 WHEN 'team' THEN 'Team Updated'
+                 WHEN 'device' THEN 'Device Updated'
+                 ELSE 'Activity Recorded'
+               END
+             ) AS event_type,
+             COALESCE(NULLIF(btrim(a.detail), ''), 'Activity recorded') AS detail,
+             a.created_at
+      FROM orca.activity_log a
+      LEFT JOIN orca.users u ON u.id = a.actor_id
+      LEFT JOIN orca.contacts c ON c.id = a.contact_id
+      WHERE a.event_id = $1
     `;
     const params = [req.event.id];
 
     if (!isAdmin) {
       params.push(req.user.id);
-      queryStr += ` AND (actor_id = $${params.length} OR contact_id IN (SELECT id FROM orca.contacts WHERE event_id = $1 AND owner_id = $${params.length}))`;
+      queryStr += ` AND (a.actor_id = $${params.length} OR a.contact_id IN (SELECT id FROM orca.contacts WHERE event_id = $1 AND owner_id = $${params.length}))`;
     }
 
     if (category === "Sends") {
-      queryStr += " AND kind IN ('send', 'retry')";
+      queryStr += " AND a.kind IN ('send', 'retry')";
     } else if (category === "Replies") {
-      queryStr += " AND kind IN ('reply', 'reply_sent')";
+      queryStr += " AND a.kind IN ('reply', 'reply_sent', 'human_review')";
     } else if (category === "Opt-outs") {
-      queryStr += " AND kind IN ('opt_out', 'opt_out_reversed')";
+      queryStr += " AND a.kind IN ('opt_out', 'opt_out_reversed')";
     } else if (category === "Changes") {
-      queryStr += " AND kind IN ('status', 'group', 'exclude', 'export', 'faq', 'import', 'delete_data', 'allocation', 'team')";
+      queryStr += " AND a.kind IN ('status', 'group', 'exclude', 'export', 'faq', 'import', 'delete_data', 'allocation', 'team', 'rulebook', 'device')";
     }
 
-    queryStr += " ORDER BY created_at DESC LIMIT 100";
+    queryStr += " ORDER BY a.created_at DESC, a.id DESC LIMIT 100";
 
     const { rows } = await db.query(queryStr, params);
     return res.status(200).json({ category, activities: rows });

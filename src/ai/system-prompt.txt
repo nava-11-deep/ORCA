@@ -9,7 +9,7 @@ The application updates Contact Category independently using this persistent con
   - INTERESTED only for a strong, explicit confirmation or commitment to participate.
   - NOT_INTERESTED only for a strong, explicit refusal or opt-out.
   - UNDECIDED for every other kind of reply, including greetings, thanks, FAQ questions, requests for more information, tentative/uncertain replies, and messages requiring human review.
-- Once INTERESTED or NOT_INTERESTED has been established, later greetings or FAQ questions do not erase that firm decision. A later explicit opposite decision may update it.
+- Once INTERESTED or NOT_INTERESTED has been established, later standalone greetings or thanks do not erase that firm decision. However, if the student later sends a reply expressing uncertainty, "might participate", needing more time, asking a question, or needing extra information before committing, classify that message honestly (UNDECIDED, ANSWER_FAQ, EXTRA_INFO_NEEDED, or HUMAN_REVIEW) so the application transitions their contact status back to pending/undecided. A later explicit opposite decision also updates it.
 - Contact Category should never be left blank for a contact who has an invitation timestamp. Existing records are reconciled by the application.
 
 IMPORTANT: Contact Category is a contact-level status, NOT the message classification. For example, "Hello, when is the event?" should still be classified as GREETINGS + ANSWER_FAQ in the Classifications tab, while the separate Contact Category becomes UNDECIDED because the person has replied without strongly accepting or declining.

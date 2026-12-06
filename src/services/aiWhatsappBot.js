@@ -124,11 +124,20 @@ function deriveConfidenceFloat(confidence) {
  */
 function mapCategoriesToOrcaIntent(categories, existingIntent = null) {
   const list = Array.isArray(categories) ? categories : [];
+  if (list.includes("UNDECIDED") || list.includes("PENDING") || list.includes("HUMAN_REVIEW")) {
+    return "undecided";
+  }
+  if (list.includes("ANSWER_FAQ") || list.includes("EXTRA_INFO_NEEDED")) {
+    if (list.includes("NOT_INTERESTED")) return "declined";
+    if (list.includes("INTERESTED")) return "interested";
+    return "question";
+  }
   if (list.includes("NOT_INTERESTED")) return "declined";
   if (list.includes("INTERESTED")) return "interested";
-  if (list.includes("ANSWER_FAQ") || list.includes("EXTRA_INFO_NEEDED")) return "question";
-  if (existingIntent === "interested" || existingIntent === "declined") {
-    return existingIntent;
+  if (list.length > 0 && list.every((c) => c === "GREETINGS")) {
+    if (existingIntent === "interested" || existingIntent === "declined") {
+      return existingIntent;
+    }
   }
   return "undecided";
 }
@@ -139,19 +148,29 @@ function mapCategoriesToOrcaIntent(categories, existingIntent = null) {
  */
 function mapCategoriesToContactCategory(categories, existingCategory = "") {
   const list = Array.isArray(categories) ? categories : [];
+  if (list.includes("UNDECIDED") || list.includes("PENDING") || list.includes("HUMAN_REVIEW")) {
+    return "UNDECIDED";
+  }
+  if (list.includes("ANSWER_FAQ") || list.includes("EXTRA_INFO_NEEDED")) {
+    if (list.includes("NOT_INTERESTED")) return "NOT_INTERESTED";
+    if (list.includes("INTERESTED")) return "INTERESTED";
+    return "UNDECIDED";
+  }
   if (list.includes("INTERESTED")) return "INTERESTED";
   if (list.includes("NOT_INTERESTED")) return "NOT_INTERESTED";
-  if (["INTERESTED", "NOT_INTERESTED"].includes(existingCategory)) {
-    return existingCategory;
+  if (list.length > 0 && list.every((c) => c === "GREETINGS")) {
+    if (["INTERESTED", "NOT_INTERESTED"].includes(existingCategory)) {
+      return existingCategory;
+    }
   }
   return "UNDECIDED";
 }
 
 /**
  * Resolves event folder assets (system-prompt.txt, faqs.txt, invite.txt, rules.pdf)
- * combined with approved FAQs stored in PostgreSQL (`orca.faqs`).
+ * combined with the DB-persisted event rulebook (`orca.events.rulebook_content`) and approved FAQs (`orca.faqs`).
  */
-function loadEventPromptConfig(eventName, dbFaqs = []) {
+function loadEventPromptConfig(eventName, dbFaqs = [], dbRulebook = "") {
   const basePrompt = fs.existsSync(SYSTEM_PROMPT_FILE)
     ? fs.readFileSync(SYSTEM_PROMPT_FILE, "utf8")
     : "Classify incoming event participant WhatsApp messages into JSON {categories, confidence, auto_reply, attachment}.\nFAQ:\n{{FAQ}}";
@@ -189,7 +208,11 @@ function loadEventPromptConfig(eventName, dbFaqs = []) {
     .filter((f) => f && f.question && f.answer)
     .map((f) => `Q: ${f.question}\nA: ${f.answer}`);
 
+  const cleanRulebook = typeof dbRulebook === "string" ? dbRulebook.trim() : "";
   const mergedFaqSections = [];
+  if (cleanRulebook) {
+    mergedFaqSections.push(`=== OFFICIAL EVENT RULEBOOK ===\n${cleanRulebook}`);
+  }
   if (dbFaqLines.length) mergedFaqSections.push(dbFaqLines.join("\n\n"));
   if (fileFaqs) mergedFaqSections.push(fileFaqs);
   const faqText = mergedFaqSections.join("\n\n").trim() || "No official FAQ entries provided yet.";
@@ -201,6 +224,7 @@ function loadEventPromptConfig(eventName, dbFaqs = []) {
     faqText,
     inviteText,
     rulesFile,
+    rulebookApplied: Boolean(cleanRulebook),
   };
 }
 
@@ -428,9 +452,9 @@ async function recordIncomingAndClassify({
   if (!eventId) throw new Error("eventId is required");
   if (!cleanBody) throw new Error("Message body is required");
 
-  // Resolve event info & approved FAQs
+  // Resolve event info, saved rulebook & approved FAQs
   const evRes = await dbPool.query(
-    `SELECT id, name, auto_reply_enabled, test_mode FROM orca.events WHERE id = $1`,
+    `SELECT id, name, auto_reply_enabled, test_mode, rulebook_content, rulebook_title FROM orca.events WHERE id = $1`,
     [eventId]
   );
   if (!evRes.rows.length) {
@@ -571,7 +595,7 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
       `Student: ${cleanBody}`,
     ].join("\n");
 
-    const eventConfig = loadEventPromptConfig(eventRow.name, faqRes.rows);
+    const eventConfig = loadEventPromptConfig(eventRow.name, faqRes.rows, eventRow.rulebook_content || "");
     classification = await classifyTranscript(transcript, eventConfig, geminiOptions);
   }
 
@@ -582,6 +606,20 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
   const newContactCategory = isStop
     ? "NOT_INTERESTED"
     : mapCategoriesToContactCategory(categories, contact.contact_category);
+  const nextResponseStatus =
+    isStop || orcaIntent === "declined"
+      ? "NOT_INTERESTED"
+      : orcaIntent === "interested"
+      ? "INTERESTED"
+      : "PENDING";
+  const prevResponseStatus = contact.response_status || "NOT_CONTACTED";
+  const needsHumanReview =
+    !isStop &&
+    (categories.some((c) =>
+      ["HUMAN_REVIEW", "API_FAILURE", "UNDECIDED", "EXTRA_INFO_NEEDED"].includes(c)
+    ) ||
+      orcaIntent === "undecided");
+  const reviewStatus = needsHumanReview ? "pending" : "resolved";
   const confInt = deriveConfidenceInt(classification.confidence);
   const autoReplyText = buildAutoReplyText({
     categories,
@@ -593,8 +631,8 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
   await dbPool.withTransaction(async (client) => {
     await client.query(
       `INSERT INTO orca.reply_classifications
-         (reply_id, intent, confidence, source, model_version, latest_reply, category, draft_reply, reply_sent, volunteer_id)
-       VALUES ($1, $2, $3, 'orca', $4, $5, $6, $7, $8, $9)`,
+         (reply_id, intent, confidence, source, model_version, latest_reply, category, draft_reply, reply_sent, volunteer_id, review_status)
+       VALUES ($1, $2, $3, 'orca', $4, $5, $6, $7, $8, $9, $10)`,
       [
         replyId,
         orcaIntent,
@@ -605,6 +643,7 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
         classification.auto_reply || autoReplyText || null,
         Boolean(autoReplyText) && !deferAutoReply,
         volunteerId || contact.owner_id,
+        reviewStatus,
       ]
     );
 
@@ -621,14 +660,26 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
       );
     }
 
+    const snippet = cleanBody.length > 90 ? `${cleanBody.slice(0, 87)}...` : cleanBody;
+    const statusShift =
+      prevResponseStatus !== nextResponseStatus
+        ? ` · Status: ${prevResponseStatus} -> ${nextResponseStatus}`
+        : ` · Status: ${nextResponseStatus}`;
+    const eventType = isStop
+      ? "Contact Opted Out"
+      : categories.includes("HUMAN_REVIEW")
+      ? "Human Review Flagged"
+      : "Inbound Reply";
+
     await client.query(
-      `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, detail)
-       VALUES ($1, $2, $3, 'ORCA AI', 'reply', $4)`,
+      `INSERT INTO orca.activity_log (event_id, contact_id, actor_id, actor_label, kind, event_type, detail)
+       VALUES ($1, $2, $3, 'AI Classifier', 'reply', $4, $5)`,
       [
         eventId,
         contact.id,
         volunteerId || contact.owner_id,
-        `WhatsApp reply classified as ${categories.join(", ")} (${confInt}% confidence)`,
+        eventType,
+        `${contact.name}${contact.phone ? ` (${contact.phone})` : ""}: “${snippet}” · ${categories.join(", ")} (${confInt}% confidence)${statusShift}`,
       ]
     );
   });
@@ -640,6 +691,8 @@ const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
     contactId: contact.id,
     categories,
     orcaIntent,
+    responseStatus: nextResponseStatus,
+    reviewStatus,
     contactCategory: isStop ? "NOT_INTERESTED" : newContactCategory,
     confidence: confInt,
     draftReply: classification.auto_reply || autoReplyText || "",
