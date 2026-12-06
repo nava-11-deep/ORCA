@@ -383,7 +383,34 @@ router.post(
         }
 
         const row = current.rows[0];
-        if (row.status === status) return { status, alreadyRecorded: true };
+
+        if (row.status === status) {
+          // Recover the WhatsApp ID if the message was
+          // previously marked as sent without storing its ID.
+          if (status === "sent" && b.providerMessageId) {
+            if (
+              row.provider_message_id &&
+              row.provider_message_id !== b.providerMessageId
+            ) {
+              throw new AppError(
+                409,
+                "PROVIDER_MESSAGE_ID_CONFLICT",
+                "A different WhatsApp message ID is already recorded"
+              );
+            }
+
+            if (!row.provider_message_id) {
+              await client.query(
+                `UPDATE orca.campaign_messages
+                 SET provider_message_id = $2
+                 WHERE id = $1`,
+                [req.params.id, b.providerMessageId]
+              );
+            }
+          }
+
+          return { status, alreadyRecorded: true };
+        }
         if (row.status !== "queued") {
           throw new AppError(409, "MESSAGE_RESULT_CONFLICT", `Message is already marked as ${row.status}`);
         }
@@ -465,7 +492,7 @@ router.post(
           throw new AppError(404, "REPLY_CLAIM_NOT_FOUND", "This reply is no longer assigned to this worker");
         }
         const row = current.rows[0];
-        if (row.status === status) return { status, alreadyRecorded: true };
+            if (row.status === status) return { status, alreadyRecorded: true };
         if (row.status !== "queued") {
           throw new AppError(409, "REPLY_RESULT_CONFLICT", `Reply is already marked as ${row.status}`);
         }
