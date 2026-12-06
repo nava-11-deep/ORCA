@@ -582,7 +582,7 @@ router.post(
           return { matched: true, kind: "reply" };
         }
 
-        return { matched: false, pending: true };
+        return { matched: false, pending: false, unknown: true };
       });
 
       return res.status(200).json({ ok: true, ...outcome });
@@ -654,12 +654,23 @@ router.post("/worker/inbound/:replyId/auto-reply-result", requireWorker, validat
       if (!body) return { recorded: false, alreadyRecorded: false };
       const status = req.body.ok ? "sent" : "failed";
       await client.query(
-        `INSERT INTO orca.reply_answers
-         (reply_id, answered_by, faq_id, body, was_auto, status, sent_at, failure_reason)
-         VALUES ($1, NULL, NULL, $2, true, $3::orca.delivery_status,
-                 CASE WHEN $3::orca.delivery_status = 'sent'::orca.delivery_status THEN now() ELSE NULL END, $4)`,
-        [req.params.replyId, body, status, req.body.ok ? null : (req.body.error || "WhatsApp auto-reply failed")]
-      );
+  `INSERT INTO orca.reply_answers
+   (reply_id, answered_by, faq_id, body, was_auto, status,
+    worker_device_id, external_message_id, sent_at, failure_reason)
+   VALUES ($1, NULL, NULL, $2, true, $3::orca.delivery_status,
+           $4, $5,
+           CASE WHEN $3::orca.delivery_status = 'sent'::orca.delivery_status
+                THEN now() ELSE NULL END,
+           $6)`,
+  [
+    req.params.replyId,
+    body,
+    status,
+    req.worker.device_id,
+    req.body.providerMessageId || null,
+    req.body.ok ? null : (req.body.error || "WhatsApp auto-reply failed")
+  ]
+);
       await client.query(
         "UPDATE orca.reply_classifications SET reply_sent = $2 WHERE reply_id = $1",
         [req.params.replyId, Boolean(req.body.ok)]
