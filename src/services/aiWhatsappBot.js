@@ -33,6 +33,26 @@ function isRulebookRequest(messageText) {
   );
 }
 
+function buildRulebookCaption(geminiAutoReply, eventName) {
+  const officialMsg = `Here is the official rulebook for ${eventName}.`;
+  const raw = String(geminiAutoReply || "").trim();
+  if (!raw) return officialMsg;
+
+  const keptLines = raw
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line &&
+        !line.toLowerCase().includes(officialMsg.toLowerCase()) &&
+        !/^(?:here(?:'s|\s+is)\s+(?:the\s+)?(?:official\s+)?rule\s*book|i(?:'ve|\s+have)\s+attached\s+(?:the\s+)?rule\s*book|please\s+find\s+(?:the\s+)?(?:official\s+)?rule\s*book)/i.test(
+          line
+        )
+    );
+
+  return keptLines.length ? `${keptLines.join("\n\n")}\n\n${officialMsg}` : officialMsg;
+}
+
 const MESSAGE_CATEGORIES = [...MODEL_CATEGORIES, "API_FAILURE", "NO_REPLY"];
 const CONTACT_CATEGORY_VALUES = ["INTERESTED", "NOT_INTERESTED", "NO_REPLY", "UNDECIDED"];
 const CONFIDENCE_MINIMUM = 0.75;
@@ -702,15 +722,22 @@ async function recordIncomingAndClassify({
   const reviewStatus = needsHumanReview ? "pending" : "resolved";
   const confInt = deriveConfidenceInt(classification.confidence);
 
-  const shouldQueueRulebookPdf = hasRulebookRequest && Boolean(rulebookPdfUrl) && !contact.is_opted_out;
-  const rulebookCaption = shouldQueueRulebookPdf
-    ? [classification.auto_reply, `Here is the official rulebook for ${eventRow.name}.`]
-        .filter(Boolean)
-        .join("\n\n")
+  const shouldSendRulebookPdf = hasRulebookRequest && Boolean(rulebookPdfUrl) && !contact.is_opted_out;
+  const shouldQueueRulebookPdf = shouldSendRulebookPdf && !deferAutoReply;
+  const rulebookCaption = shouldSendRulebookPdf
+    ? buildRulebookCaption(classification.auto_reply, eventRow.name)
     : "";
 
-  const autoReplyText = shouldQueueRulebookPdf
-    ? ""
+  const rulebookAttachment = shouldSendRulebookPdf
+    ? {
+        url: rulebookPdfUrl,
+        mimeType: "application/pdf",
+        fileName: rulebookPdfFilename,
+      }
+    : null;
+
+  const autoReplyText = shouldSendRulebookPdf
+    ? rulebookCaption
     : buildAutoReplyText({
         categories,
         classification,
@@ -720,7 +747,9 @@ async function recordIncomingAndClassify({
 
   const draftNote = missingRulebookFallback
     ? "Contact requested rulebook, but no rulebook PDF is uploaded for this event"
-    : classification.auto_reply || rulebookCaption || autoReplyText || null;
+    : shouldSendRulebookPdf
+    ? rulebookCaption
+    : classification.auto_reply || autoReplyText || null;
 
   await dbPool.withTransaction(async (client) => {
     await client.query(
@@ -769,7 +798,7 @@ async function recordIncomingAndClassify({
         : ` · Status: ${nextResponseStatus}`;
     const eventType = isStop
       ? "Contact Opted Out"
-      : shouldQueueRulebookPdf
+      : shouldSendRulebookPdf
       ? "Rulebook PDF Auto-Reply"
       : missingRulebookFallback
       ? "Human Review Flagged"
@@ -779,8 +808,8 @@ async function recordIncomingAndClassify({
 
     const extraNote = missingRulebookFallback
       ? " · Contact requested rulebook, but no rulebook PDF is uploaded for this event"
-      : shouldQueueRulebookPdf
-      ? ` · Queued PDF “${rulebookPdfFilename}”`
+      : shouldSendRulebookPdf
+      ? ` · Rulebook PDF “${rulebookPdfFilename}”`
       : "";
 
     await client.query(
@@ -790,7 +819,7 @@ async function recordIncomingAndClassify({
         eventId,
         contact.id,
         volunteerId || contact.owner_id,
-        shouldQueueRulebookPdf ? "reply_sent" : "reply",
+        shouldSendRulebookPdf ? "reply_sent" : "reply",
         eventType,
         `${contact.name}${contact.phone ? ` (${contact.phone})` : ""}: “${snippet}” · ${categories.join(", ")} (${confInt}% confidence)${statusShift}${extraNote}`,
       ]
@@ -810,9 +839,11 @@ async function recordIncomingAndClassify({
     confidence: confInt,
     draftReply: draftNote || "",
     autoReplyText,
+    autoReplyAttachment: rulebookAttachment,
+    autoReplyAttachments: rulebookAttachment ? [rulebookAttachment] : [],
     attachment: hasRulebookRequest && rulebookPdfUrl ? "rules" : classification.attachment || "",
     rulebookAutoReplyQueued: shouldQueueRulebookPdf,
-    rulebookMedia: shouldQueueRulebookPdf
+    rulebookMedia: shouldSendRulebookPdf
       ? {
           mediaType: "document",
           mediaUrl: rulebookPdfUrl,

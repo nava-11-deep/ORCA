@@ -475,6 +475,29 @@ describe("Regression Suite: Status Transitions, Activity Log, Human Review & Rul
 
     await db.query("UPDATE orca.events SET test_mode = false WHERE id = $1", [fixture.event.id]);
 
+    // 4a. Gemini returning redundant rulebook text alongside REQUEST_RULEBOOK is deduplicated cleanly
+    const dedupRes = await aiBot.recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: contactA.id,
+      body: "i want rulebook",
+      externalMessageId: "rb-pdf-dedup-1",
+      dbPool: db,
+      deferAutoReply: true,
+      geminiOptions: {
+        apiKey: "test-key",
+        fetchFn: fakeGeminiFetch(
+          ["ANSWER_FAQ", "REQUEST_RULEBOOK"],
+          0.95,
+          `Here is the official rulebook for ${fixture.event.name}.`
+        ),
+      },
+    });
+    assert.equal(dedupRes.autoReplyText, `Here is the official rulebook for ${fixture.event.name}.`);
+    assert.equal(dedupRes.autoReplyAttachment.mimeType, "application/pdf");
+    assert.equal(dedupRes.autoReplyAttachment.fileName, "TechFest_2026_Rulebook.pdf");
+    assert.equal(dedupRes.autoReplyAttachments.length, 1);
+
+    // 4b. /api/worker/inbound returns autoReplyText + autoReplyAttachment + autoReplyAttachments
     const inboundRes = await request(app)
       .post("/api/worker/inbound")
       .set("Authorization", `Bearer ${workerToken}`)
@@ -487,14 +510,24 @@ describe("Regression Suite: Status Transitions, Activity Log, Human Review & Rul
     assert.equal(inboundRes.status, 200);
     assert.ok(inboundRes.body.categories.includes("REQUEST_RULEBOOK"));
     assert.equal(inboundRes.body.responseStatus, "INTERESTED"); // still preserved!
-    assert.equal(inboundRes.body.rulebookAutoReplyQueued, true);
-    assert.equal(inboundRes.body.rulebookMedia.mediaType, "document");
-    assert.equal(inboundRes.body.rulebookMedia.mimeType, "application/pdf");
-    assert.equal(inboundRes.body.rulebookMedia.fileName, "TechFest_2026_Rulebook.pdf");
+    assert.equal(inboundRes.body.autoReplyText, `Here is the official rulebook for ${fixture.event.name}.`);
+    assert.equal(inboundRes.body.autoReplyAttachment.url, upRes.body.rulebook_pdf_url);
+    assert.equal(inboundRes.body.autoReplyAttachment.mimeType, "application/pdf");
+    assert.equal(inboundRes.body.autoReplyAttachment.fileName, "TechFest_2026_Rulebook.pdf");
+    assert.equal(inboundRes.body.autoReplyAttachments.length, 1);
 
-    // 5. Worker polls /api/worker/queue (or /api/worker/poll) and receives document payload
+    // 5. Server-queued rulebook document appears in /api/worker/poll with mimeType + fileName + attachments
+    await aiBot.recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: contactA.id,
+      body: "send rulebook again please",
+      externalMessageId: "rb-pdf-poll-1",
+      dbPool: db,
+      skipGemini: true,
+      deferAutoReply: false,
+    });
     const qRes = await request(app)
-      .get("/api/worker/queue")
+      .get("/api/worker/poll")
       .set("Authorization", `Bearer ${workerToken}`);
     assert.equal(qRes.status, 200);
     assert.equal(qRes.body.replies.length, 1);
@@ -502,7 +535,9 @@ describe("Regression Suite: Status Transitions, Activity Log, Human Review & Rul
     assert.equal(qRes.body.replies[0].mimeType, "application/pdf");
     assert.equal(qRes.body.replies[0].fileName, "TechFest_2026_Rulebook.pdf");
     assert.ok(qRes.body.replies[0].mediaUrl);
-    assert.ok(qRes.body.replies[0].text.includes("official rulebook"));
+    assert.equal(qRes.body.replies[0].attachments[0].mimeType, "application/pdf");
+    assert.equal(qRes.body.replies[0].attachments[0].fileName, "TechFest_2026_Rulebook.pdf");
+    assert.equal(qRes.body.replies[0].text, `Here is the official rulebook for ${fixture.event.name}.`);
 
     // Activity log records both upload and Rulebook PDF Auto-Reply
     const logRes = await request(app)

@@ -261,6 +261,7 @@ async function workerQueueHandler(req, res, next) {
                        'id', a.id,
                        'fileName', a.file_name,
                        'mimeType', a.mime_type,
+                       'mediaType', CASE WHEN a.mime_type = 'application/pdf' THEN 'document' ELSE 'image' END,
                        'url', '/api/worker/attachments/' || a.id
                      ) ORDER BY cat.sort_order ASC)
                      FROM orca.campaign_attachments cat
@@ -341,6 +342,14 @@ async function workerQueueHandler(req, res, next) {
                   mediaUrl: resolvedMediaUrl,
                   mimeType: r.mime_type || "application/pdf",
                   fileName: r.file_name || "Rulebook.pdf",
+                  attachments: [
+                    {
+                      url: resolvedMediaUrl,
+                      mimeType: r.mime_type || "application/pdf",
+                      fileName: r.file_name || "Rulebook.pdf",
+                      mediaType: r.media_type,
+                    },
+                  ],
                 }
               : {}),
           };
@@ -673,11 +682,13 @@ router.post("/worker/inbound/:replyId/auto-reply-result", requireWorker, validat
   try {
     const outcome = await db.withTransaction(async (client) => {
       const reply = await client.query(
-        `SELECT ir.id, ir.contact_id, rc.draft_reply
+        `SELECT ir.id, ir.contact_id, rc.draft_reply, rc.category,
+                e.rulebook_pdf_url, e.rulebook_pdf_filename
          FROM orca.inbound_replies ir
          JOIN orca.contacts c ON c.id = ir.contact_id
+         JOIN orca.events e ON e.id = ir.event_id
          JOIN LATERAL (
-           SELECT draft_reply, volunteer_id
+           SELECT draft_reply, volunteer_id, category
            FROM orca.reply_classifications
            WHERE reply_id = ir.id
            ORDER BY created_at DESC LIMIT 1
@@ -702,22 +713,28 @@ router.post("/worker/inbound/:replyId/auto-reply-result", requireWorker, validat
       const body = req.body.replyText || reply.rows[0].draft_reply;
       if (!body) return { recorded: false, alreadyRecorded: false };
       const status = req.body.ok ? "sent" : "failed";
+      const isRulebook = String(reply.rows[0].category || "").includes("REQUEST_RULEBOOK") && Boolean(reply.rows[0].rulebook_pdf_url);
       await client.query(
   `INSERT INTO orca.reply_answers
    (reply_id, answered_by, faq_id, body, was_auto, status,
-    worker_device_id, external_message_id, sent_at, failure_reason)
+    worker_device_id, external_message_id, sent_at, failure_reason,
+    media_type, media_url, mime_type, file_name)
    VALUES ($1, NULL, NULL, $2, true, $3::orca.delivery_status,
            $4, $5,
            CASE WHEN $3::orca.delivery_status = 'sent'::orca.delivery_status
                 THEN now() ELSE NULL END,
-           $6)`,
+           $6, $7, $8, $9, $10)`,
   [
     req.params.replyId,
     body,
     status,
     req.worker.device_id,
     req.body.providerMessageId || null,
-    req.body.ok ? null : (req.body.error || "WhatsApp auto-reply failed")
+    req.body.ok ? null : (req.body.error || "WhatsApp auto-reply failed"),
+    isRulebook ? "document" : null,
+    isRulebook ? reply.rows[0].rulebook_pdf_url : null,
+    isRulebook ? "application/pdf" : null,
+    isRulebook ? (reply.rows[0].rulebook_pdf_filename || "Rulebook.pdf") : null,
   ]
 );
       await client.query(
