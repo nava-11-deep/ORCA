@@ -28,29 +28,13 @@ const MODEL_CATEGORIES = [
 
 function isRulebookRequest(messageText) {
   const lower = String(messageText || "").toLowerCase();
-  return /\b(rule\s*book|rulebook|rules\s*pdf|guidelines?\s*pdf|brochure\s*pdf|send\s+(?:me\s+)?(?:the\s+)?rules|share\s+(?:the\s+)?rules|get\s+(?:the\s+)?rules|problem\s*statement\s*pdf|rules\s+document)\b/i.test(
+  return /\b(rule\s*book|rulebook|rules\s*pdf|guidelines?\s*pdf|brochure\s*pdf|send\s+(?:me\s+)?(?:the\s+)?rules|share\s+(?:the\s+)?rules|get\s+(?:the\s+)?rules|what\s+are\s+(?:the\s+)?rules|problem\s*statement\s*pdf|rules\s+document)\b/i.test(
     lower
   );
 }
 
-function buildRulebookCaption(geminiAutoReply, eventName) {
-  const officialMsg = `Here is the official rulebook for ${eventName}.`;
-  const raw = String(geminiAutoReply || "").trim();
-  if (!raw) return officialMsg;
-
-  const keptLines = raw
-    .split(/\n+/)
-    .map((line) => line.trim())
-    .filter(
-      (line) =>
-        line &&
-        !line.toLowerCase().includes(officialMsg.toLowerCase()) &&
-        !/^(?:here(?:'s|\s+is)\s+(?:the\s+)?(?:official\s+)?rule\s*book|i(?:'ve|\s+have)\s+attached\s+(?:the\s+)?rule\s*book|please\s+find\s+(?:the\s+)?(?:official\s+)?rule\s*book)/i.test(
-          line
-        )
-    );
-
-  return keptLines.length ? `${keptLines.join("\n\n")}\n\n${officialMsg}` : officialMsg;
+function buildRulebookCaption(_geminiAutoReply, eventName) {
+  return `Here is the official rulebook for ${eventName}.`;
 }
 
 const MESSAGE_CATEGORIES = [...MODEL_CATEGORIES, "API_FAILURE", "NO_REPLY"];
@@ -420,31 +404,32 @@ async function classifyTranscript(transcript, eventConfig, options = {}) {
       const askedForRulebook =
         categories.includes("REQUEST_RULEBOOK") || parsed.attachment === "rules";
 
+      // When requesting the rulebook, suppress ANSWER_FAQ and clear raw auto_reply text
+      // so internal prompt/FAQ instructions (e.g. "full rulebook is available as a PDF") never leak.
+      const normalizedCategories = askedForRulebook
+        ? [
+            ...categories.filter((c) => c !== "ANSWER_FAQ"),
+            ...(categories.includes("REQUEST_RULEBOOK") ? [] : ["REQUEST_RULEBOOK"]),
+          ]
+        : categories;
+
       const result = {
-        categories: askedForRulebook && !categories.includes("REQUEST_RULEBOOK")
-          ? [...categories, "REQUEST_RULEBOOK"]
-          : categories,
+        categories: normalizedCategories,
         confidence: confNormalized,
         auto_reply:
-          (categories.includes("ANSWER_FAQ") || askedForRulebook) &&
+          !askedForRulebook &&
+          normalizedCategories.includes("ANSWER_FAQ") &&
           typeof parsed.auto_reply === "string"
             ? parsed.auto_reply.trim()
             : "",
-        attachment:
-          askedForRulebook ||
-          (categories.includes("ANSWER_FAQ") &&
-            parsed.attachment === "rules" &&
-            eventConfig.rulesFile &&
-            fs.existsSync(eventConfig.rulesFile))
-            ? "rules"
-            : "",
+        attachment: askedForRulebook ? "rules" : "",
       };
 
-      if (categories.includes("ANSWER_FAQ") && !result.auto_reply && !result.attachment && !askedForRulebook) {
+      if (normalizedCategories.includes("ANSWER_FAQ") && !result.auto_reply && !askedForRulebook) {
         return { ...humanReview, confidence: confNormalized };
       }
 
-      if (!categories.includes("ANSWER_FAQ") && !askedForRulebook) {
+      if (!normalizedCategories.includes("ANSWER_FAQ") && !askedForRulebook) {
         result.auto_reply = "";
         result.attachment = "";
       }
@@ -474,7 +459,11 @@ function buildAutoReplyText({ categories, classification, incomingText, eventAut
   if (categories.includes("GREETINGS") && !categories.includes("ANSWER_FAQ")) {
     parts.push(buildGreetingsReply(incomingText));
   }
-  if (categories.includes("ANSWER_FAQ") && classification.auto_reply) {
+  if (
+    categories.includes("ANSWER_FAQ") &&
+    !categories.includes("REQUEST_RULEBOOK") &&
+    classification.auto_reply
+  ) {
     parts.push(classification.auto_reply);
   }
   if (categories.includes("INTERESTED")) {
@@ -686,6 +675,13 @@ async function recordIncomingAndClassify({
   const hasRulebookRequest =
     !isStop &&
     (categories.includes("REQUEST_RULEBOOK") || classification.attachment === "rules");
+  if (hasRulebookRequest) {
+    // Suppress ANSWER_FAQ so only the rulebook auto-reply & PDF delivery execute
+    categories = categories.filter((c) => c !== "ANSWER_FAQ");
+    if (!categories.includes("REQUEST_RULEBOOK")) {
+      categories.push("REQUEST_RULEBOOK");
+    }
+  }
   const rulebookPdfUrl = eventRow.rulebook_pdf_url || null;
   const rulebookPdfFilename = eventRow.rulebook_pdf_filename || "Rulebook.pdf";
   const missingRulebookFallback = hasRulebookRequest && !rulebookPdfUrl;
@@ -738,6 +734,8 @@ async function recordIncomingAndClassify({
 
   const autoReplyText = shouldSendRulebookPdf
     ? rulebookCaption
+    : hasRulebookRequest
+    ? ""
     : buildAutoReplyText({
         categories,
         classification,

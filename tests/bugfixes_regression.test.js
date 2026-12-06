@@ -475,40 +475,46 @@ describe("Regression Suite: Status Transitions, Activity Log, Human Review & Rul
 
     await db.query("UPDATE orca.events SET test_mode = false WHERE id = $1", [fixture.event.id]);
 
-    // 4a. Gemini returning redundant rulebook text alongside REQUEST_RULEBOOK is deduplicated cleanly
+    // 4a. Gemini returning ANSWER_FAQ + raw prompt note alongside REQUEST_RULEBOOK suppresses ANSWER_FAQ
+    // and enforces strict caption without leaking internal instructions
     const dedupRes = await aiBot.recordIncomingAndClassify({
       eventId: fixture.event.id,
       contactId: contactA.id,
-      body: "i want rulebook",
+      body: "Can you send the rule book",
       externalMessageId: "rb-pdf-dedup-1",
       dbPool: db,
       deferAutoReply: true,
       geminiOptions: {
         apiKey: "test-key",
         fetchFn: fakeGeminiFetch(
-          ["ANSWER_FAQ", "REQUEST_RULEBOOK"],
+          ["REQUEST_RULEBOOK", "ANSWER_FAQ"],
           0.95,
-          `Here is the official rulebook for ${fixture.event.name}.`
+          `Rules: the full rulebook is available as a PDF. Send it when asked for rules.\n\nHere is the official rulebook for ${fixture.event.name}.`
         ),
       },
     });
+    assert.deepEqual(dedupRes.categories, ["REQUEST_RULEBOOK"]);
+    assert.ok(!dedupRes.categories.includes("ANSWER_FAQ"));
     assert.equal(dedupRes.autoReplyText, `Here is the official rulebook for ${fixture.event.name}.`);
+    assert.ok(!dedupRes.autoReplyText.includes("full rulebook is available as a PDF"));
     assert.equal(dedupRes.autoReplyAttachment.mimeType, "application/pdf");
     assert.equal(dedupRes.autoReplyAttachment.fileName, "TechFest_2026_Rulebook.pdf");
     assert.equal(dedupRes.autoReplyAttachments.length, 1);
 
     // 4b. /api/worker/inbound returns autoReplyText + autoReplyAttachment + autoReplyAttachments
+    // even when rulebook keyword matches without ANSWER_FAQ
     const inboundRes = await request(app)
       .post("/api/worker/inbound")
       .set("Authorization", `Bearer ${workerToken}`)
       .send({
         jid: "919845011122@s.whatsapp.net",
         phone: "919845011122",
-        body: "Please send the rules pdf",
+        body: "Can you send the rule book",
         externalMessageId: "rb-pdf-auto-1",
       });
     assert.equal(inboundRes.status, 200);
-    assert.ok(inboundRes.body.categories.includes("REQUEST_RULEBOOK"));
+    assert.deepEqual(inboundRes.body.categories, ["REQUEST_RULEBOOK"]);
+    assert.ok(!inboundRes.body.categories.includes("ANSWER_FAQ"));
     assert.equal(inboundRes.body.responseStatus, "INTERESTED"); // still preserved!
     assert.equal(inboundRes.body.autoReplyText, `Here is the official rulebook for ${fixture.event.name}.`);
     assert.equal(inboundRes.body.autoReplyAttachment.url, upRes.body.rulebook_pdf_url);

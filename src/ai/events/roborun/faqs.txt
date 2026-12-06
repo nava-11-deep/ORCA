@@ -48,6 +48,3 @@ A: Yes. The bot must not use a combustion energy source. It must not jump over, 
 
 Q: What is the prize pool?
 A: The total prize pool is Rs. 60,000.
-
-Q: What are the rules?
-A: Rules: the full rulebook is available as a PDF. Send it when asked for rules.

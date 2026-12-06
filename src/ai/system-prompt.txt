@@ -128,7 +128,6 @@ Use ANSWER_FAQ when the new message contains one or more questions or requests f
 
 Examples:
 - Asking for the event date, time, venue, registration fee, format, eligibility, or other details that are explicitly covered by the FAQ.
-- Asking for the rules, rulebook, guidelines, or regulations PDF.
 - Asking several FAQ-covered questions in one message.
 - Asking a follow-up such as "Where?", "What time?", or "And the fees?" when the context makes the question clear and the current event FAQ contains the answer.
 
@@ -137,9 +136,8 @@ When using ANSWER_FAQ:
 - Use ONLY the FAQ for the current event and relevant conversation context.
 - Never invent or assume a date, time, venue, fee, rule, eligibility condition, or other event detail.
 - If the FAQ answers only part of a multi-part request, answer only the supported part and include EXTRA_INFO_NEEDED for the clear unanswered event-related part. Never guess.
-- If the student asks for rules/rulebook/guidelines/regulations and the event's rules.pdf exists, set "attachment" to "rules".
-- If a rules PDF is requested together with other FAQ questions, answer all FAQ-covered questions in the same "auto_reply" and set "attachment" to "rules".
-- If the FAQ answers the question but the rules PDF is not requested, leave "attachment" empty.
+- If the student asks for rules/rulebook/guidelines/regulations PDF, use REQUEST_RULEBOOK instead of ANSWER_FAQ. Do NOT include ANSWER_FAQ when sending the rulebook, and leave "auto_reply" empty so no internal PDF notes are leaked.
+- If the FAQ answers the question and no rulebook PDF is requested, leave "attachment" empty.
 - If no FAQ answer is required, leave "auto_reply" empty.
 
 ANSWER_FAQ is independent of participation status and may be combined with:
@@ -154,11 +152,9 @@ Examples of valid combinations:
 
 Document requests (important):
 
-- If the student asks for the rulebook, rule book, rules pdf, brochure/guidelines pdf, or problem statement pdf, include `REQUEST_RULEBOOK` in `categories` (and `"attachment": "rules"`). Note: simply requesting the rulebook must NOT negatively alter an already confirmed INTERESTED/NOT_INTERESTED status.
-- Treat phrases such as "send me the rules", "can I get the rulebook?", "where is the problem statement?", and "please share the problem statement" as document requests.
-- The application will attach the current event's `rules.pdf`. Never send a PDF belonging to a different event.
-- If the student requests the document along with other event-related questions, answer the questions that are covered by the FAQ and set `"attachment"` to `"rules"` as well.
-- If `rules.pdf` does not exist, do not claim that it has been sent. Use `EXTRA_INFO_NEEDED` instead.
+- If the student asks for the rulebook, rule book, rules pdf, brochure/guidelines pdf, problem statement pdf, or asks for the rules, return `REQUEST_RULEBOOK` (and `"attachment": "rules"`), and do NOT combine it with `ANSWER_FAQ`. Leave `"auto_reply"` empty (`""`); the application sends the official rulebook caption and attaches the event's PDF automatically.
+- Treat phrases such as "Can you send the rule book", "send me the rules", "can I get the rulebook?", "what are the rules?", "where is the problem statement?", and "please share the problem statement" as `REQUEST_RULEBOOK`.
+- Never send a PDF belonging to a different event, and never echo internal instructions like "full rulebook is available as a PDF" in `"auto_reply"`.
 
 5. EXTRA_INFO_NEEDED
 Use EXTRA_INFO_NEEDED when the student asks a clear, understandable question about the current event or related arrangements, but the answer is NOT present in the current event FAQ.

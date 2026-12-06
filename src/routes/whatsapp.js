@@ -336,9 +336,9 @@ async function workerQueueHandler(req, res, next) {
             jid: toWhatsAppJid(r.phone),
             contactName: r.contact_name,
             text: r.body,
-            ...(r.media_type
+            ...(r.media_type || r.media_url
               ? {
-                  mediaType: r.media_type,
+                  mediaType: r.media_type || "document",
                   mediaUrl: resolvedMediaUrl,
                   mimeType: r.mime_type || "application/pdf",
                   fileName: r.file_name || "Rulebook.pdf",
@@ -347,7 +347,7 @@ async function workerQueueHandler(req, res, next) {
                       url: resolvedMediaUrl,
                       mimeType: r.mime_type || "application/pdf",
                       fileName: r.file_name || "Rulebook.pdf",
-                      mediaType: r.media_type,
+                      mediaType: r.media_type || "document",
                     },
                   ],
                 }
