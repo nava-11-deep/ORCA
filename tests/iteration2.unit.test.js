@@ -64,3 +64,14 @@ test("buildSureTabTitle formats and sanitizes Google Sheets tab names", () => {
   assert.ok(tab.length <= 100);
   assert.ok(tab.endsWith("Sure"));
 });
+
+test("PATCH /api/contacts/:id/category SQL preserves SURELY_ACCEPTED for PENDING/INTERESTED contacts", async () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const src = fs.readFileSync(path.join(__dirname, "../src/routes/contacts_actions.js"), "utf8");
+  assert.match(src, /SET contact_category = \$1,\s*surely_accepted_by = CASE WHEN \$2::boolean THEN \$3::uuid ELSE NULL END,\s*surely_accepted_at = CASE WHEN \$2::boolean THEN NOW\(\) ELSE NULL END/);
+  assert.match(src, /if \(updRes\.rows\[0\]\.contact_category !== category\)/);
+  // Verify trigger in Migration 12 preserves SURELY_ACCEPTED regardless of response_status
+  const mig = fs.readFileSync(path.join(__dirname, "../12_surely_accepted_category.sql"), "utf8");
+  assert.match(mig, /IF NEW\.contact_category = 'SURELY_ACCEPTED' THEN\s*RETURN NEW;\s*END IF;/);
+});
