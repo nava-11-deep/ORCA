@@ -665,10 +665,15 @@ router.get("/contacts/export", requireAuth, requireEvent, async (req, res, next)
   try {
     const isAdmin = req.event.isAdmin;
     const contactIds = req.query.ids ? String(req.query.ids).split(",") : null;
+    const tab = req.query.tab ? String(req.query.tab).trim().toLowerCase() : "";
+    const ownerFilter = req.query.ownerFilter ? String(req.query.ownerFilter).trim() : "";
+    const search = req.query.q ? String(req.query.q).trim().toLowerCase() : "";
 
     let queryStr = `
       SELECT c.name, c.college, c.phone, c.email, cr.reach, c.intent, c.response_status,
-             c.is_opted_out, c.is_excluded, COALESCE(u.name, 'Unassigned') AS owner_name
+             c.contact_category, c.is_opted_out, c.is_excluded,
+             c.created_at, c.updated_at, c.surely_accepted_at,
+             COALESCE(u.name, 'Unassigned') AS owner_name
       FROM orca.contacts c
       JOIN orca.contact_reach cr ON cr.contact_id = c.id
       LEFT JOIN orca.users u ON u.id = c.owner_id
@@ -684,6 +689,42 @@ router.get("/contacts/export", requireAuth, requireEvent, async (req, res, next)
     if (contactIds && contactIds.length > 0) {
       params.push(contactIds);
       queryStr += ` AND c.id = ANY($${params.length})`;
+    }
+
+    if (tab) {
+      queryStr += ` AND c.is_excluded = FALSE`;
+      if (tab === "interested") {
+        queryStr += ` AND c.is_opted_out = FALSE AND c.response_status = 'INTERESTED'`;
+      } else if (tab === "surely_accepted") {
+        queryStr += ` AND c.is_opted_out = FALSE AND c.contact_category = 'SURELY_ACCEPTED'`;
+      } else if (tab === "need_time") {
+        queryStr += ` AND c.is_opted_out = FALSE AND c.response_status = 'NEED_TIME_TO_DECIDE'`;
+      } else if (tab === "pending") {
+        queryStr += ` AND c.is_opted_out = FALSE AND c.response_status = 'PENDING'`;
+      } else if (tab === "not_contacted") {
+        queryStr += ` AND c.is_opted_out = FALSE AND c.response_status = 'NOT_CONTACTED'`;
+      } else if (tab === "not_interested") {
+        queryStr += ` AND c.is_opted_out = FALSE AND c.response_status = 'NOT_INTERESTED'`;
+      } else if (tab === "opted_out") {
+        queryStr += ` AND c.is_opted_out = TRUE`;
+      } else if (tab === "unassigned") {
+        queryStr += ` AND c.owner_id IS NULL`;
+      }
+    }
+
+    if (isAdmin && ownerFilter && ownerFilter !== "all") {
+      if (ownerFilter === "unassigned") {
+        queryStr += ` AND c.owner_id IS NULL`;
+      } else if (UUID_REGEX.test(ownerFilter)) {
+        params.push(ownerFilter);
+        queryStr += ` AND c.owner_id = $${params.length}`;
+      }
+    }
+
+    if (search) {
+      params.push(`%${search}%`);
+      const p = `$${params.length}`;
+      queryStr += ` AND (LOWER(COALESCE(c.name, '')) LIKE ${p} OR LOWER(COALESCE(c.college, '')) LIKE ${p} OR LOWER(COALESCE(c.phone, '')) LIKE ${p} OR LOWER(COALESCE(c.email, '')) LIKE ${p})`;
     }
 
     queryStr += " ORDER BY c.created_at ASC";
@@ -702,11 +743,23 @@ router.get("/contacts/export", requireAuth, requireEvent, async (req, res, next)
       if (/^[\s\u0000-\u001f]*[=+\-@]/.test(text)) text = `'${text}`;
       return `"${text.replace(/"/g, '""')}"`;
     };
-    let csv = "Name,College,Phone,Email,Assigned Volunteer,Reach,Response Status,Excluded\n";
+    let csv = "Name,Phone,Email,College,Contact Category,Response Status,Assigned Volunteer,Reach,Excluded,Created At,Updated At\n";
     for (const r of rows) {
       const statusLabel = r.is_opted_out ? "OPTED_OUT" : r.response_status || "NOT_CONTACTED";
       const reachText = reachMap[r.reach] || "No channel";
-      csv += [r.name, r.college, r.phone, r.email, r.owner_name, reachText, statusLabel, r.is_excluded ? "yes" : "no"]
+      csv += [
+        r.name,
+        r.phone,
+        r.email,
+        r.college,
+        r.contact_category || "NO_REPLY",
+        statusLabel,
+        r.owner_name,
+        reachText,
+        r.is_excluded ? "yes" : "no",
+        r.created_at ? new Date(r.created_at).toISOString() : "",
+        r.updated_at ? new Date(r.updated_at).toISOString() : "",
+      ]
         .map(csvCell)
         .join(",") + "\n";
     }
@@ -714,10 +767,25 @@ router.get("/contacts/export", requireAuth, requireEvent, async (req, res, next)
     await db.query(
       `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, detail)
        VALUES ($1, $2, $3, 'export', $4)`,
-      [req.event.id, req.user.id, req.user.name, `Exported ${rows.length} contacts to CSV`]
+      [req.event.id, req.user.id, req.user.name, `Exported ${rows.length} contacts to CSV${tab ? ` (${tab})` : ""}`]
     );
 
-    res.setHeader("Content-Type", "text/csv");
+    const tabFileMap = {
+      all: "ORCA_All_Participants.csv",
+      interested: "ORCA_Interested.csv",
+      surely_accepted: "ORCA_Surely_Accepted.csv",
+      need_time: "ORCA_Need_Time.csv",
+      pending: "ORCA_Pending.csv",
+      not_contacted: "ORCA_Not_Contacted.csv",
+      not_interested: "ORCA_Not_Interested.csv",
+      opted_out: "ORCA_Opted_Out.csv",
+      unassigned: "ORCA_Unassigned.csv",
+    };
+    const filename = tabFileMap[tab] || "ORCA_Contacts.csv";
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    return res.status(200).send(csv);
     res.setHeader("Content-Disposition", 'attachment; filename="orca_contacts.csv"');
     return res.status(200).send(csv);
   } catch (err) {

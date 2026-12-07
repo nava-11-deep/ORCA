@@ -2092,12 +2092,16 @@ function panelHTML(r){
  var mine=canEdit(r.owner);
  var statusOpts=["NOT_CONTACTED","PENDING","INTERESTED","NEED_TIME_TO_DECIDE","NOT_INTERESTED"];
  var stBox=r.opt?'<span class="small">Opted out · reverse it first</span>':'<select '+(mine?"":"disabled")+' onchange="setParticipantStatus(\''+r.id+'\',this.value)">'+statusOpts.map(function(s){return '<option value="'+s+'" '+((r.responseStatus||"NOT_CONTACTED")===s?"selected":"")+'>'+esc(STATUS_LABELS[s])+'</option>'}).join("")+'</select>';
+ var catOpts=[["NO_REPLY","No Reply"],["INTERESTED","Interested"],["SURELY_ACCEPTED","Surely Accepted"],["UNDECIDED","Need Time"],["NOT_INTERESTED","Not Interested"]];
+ var curCat=r.contactCategory||"NO_REPLY";
+ var catBox=r.opt?'<span class="small">Opted out · reverse it first</span>':'<select '+(mine?"":"disabled")+' onchange="setContactCategory(\''+r.id+'\',this.value)">'+catOpts.map(function(c){return '<option value="'+c[0]+'" '+(curCat===c[0]?"selected":"")+'>'+esc(c[1])+'</option>'}).join("")+'</select>';
  var dis=mine?"":" disabled";
  var ownerSel = isC() ? '<div class="row" style="margin:8px 0"><span class="small">Assigned to:</span><select onchange="if(this.value!==\'__same\'){S.sel={\''+r.id+'\':true};allocateSelected(this.value);}" style="min-width:180px"><option value="__same">'+esc(r.owner||"Unassigned")+'</option><option value="UNASSIGN">Unassigned</option>'+TEAM_PEOPLE.map(function(m){return '<option value="'+m.id+'">'+esc(m.name)+' ('+esc(m.role)+')</option>';}).join("")+'</select></div>' : '';
  return '<div class="pn-head"><div><div class="h2" style="font-size:20px;margin:0">'+esc(r.name)+'</div><div class="small">'+esc(r.col||"")+' · '+esc(r.em||"")+' · '+esc(r.ph||"")+'</div></div><button class="b" onclick="closePanel()">Close</button></div>'+
  '<div class="row" style="margin:10px 0"><span class="chip bl">'+REACHTXT[r.reach]+'</span>'+statusChipHtml(r)+(r.excl?'<span class="chip">Excluded</span>':'')+'<span class="chip">Owner: '+esc(r.owner||"Unassigned")+'</span></div>'+
  (mine?"":'<div class="tint a"><div class="small">Read only. Only '+esc(r.owner)+' can change this contact.</div></div>')+
  '<div class="row" style="margin:12px 0"><span class="small">Response status:</span> '+stBox+'</div>'+
+ '<div class="row" style="margin:12px 0"><span class="small">Contact category:</span> '+catBox+'</div>'+
  ownerSel+
  (S.reverseFor===r.id&&mine?reverseForm(r.id):'')+
  '<div class="row" style="margin:0 0 14px"><button class="p" onclick="messageContact(\''+r.id+'\')">Message this person</button>'+
@@ -2145,7 +2149,7 @@ function S3(){
  var ownerDrop=isC()?'<select onchange="S.cOwnerFilter=this.value;render()" style="max-width:210px"><option value="all">All volunteers</option><option value="unassigned" '+(S.cOwnerFilter==="unassigned"?"selected":"")+'>Unassigned only</option>'+TEAM_PEOPLE.map(function(m){return '<option value="'+m.id+'" '+(S.cOwnerFilter===m.id?"selected":"")+'>'+esc(m.name)+' ('+esc(m.role)+')</option>';}).join("")+'</select>':'';
  var allocBar=isC()?'<div class="row" style="margin:0"><select id="bulk_alloc_vol" style="max-width:200px"><option value="">Assign selected to...</option><option value="UNASSIGN">Unassigned</option>'+TEAM_PEOPLE.map(function(m){return '<option value="'+m.id+'">'+esc(m.name)+' ('+esc(m.role)+')</option>';}).join("")+'</select><button class="p" onclick="var v=$(\'bulk_alloc_vol\').value;if(!v){toast(\'Choose a volunteer first\');return;}allocateSelected(v)">Assign</button></div>':'';
  return '<h1>Participants</h1>'+(S.cForm?contactForm():'')+
- '<div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><div>'+tabs.map(function(t){return '<span class="chip '+(S.ctab===t[0]?"on":"")+'" onclick="S.ctab=\''+t[0]+'\';render()">'+t[0]+' <span class="c">'+t[1]+'</span></span>'}).join("")+'</div><div class="row" style="margin:0"><button class="p" onclick="openCForm()">+ Add participant</button><button class="b" onclick="go(\'S4\')">Import Excel</button>'+(isC()?'<button class="b" onclick="go(\'S_ALLOC\')">Allocate evenly</button>':'')+'</div></div>'+
+ '<div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><div>'+tabs.map(function(t){return '<span class="chip '+(S.ctab===t[0]?"on":"")+'" onclick="S.ctab=\''+t[0]+'\';render()">'+t[0]+' <span class="c">'+t[1]+'</span></span>'}).join("")+'</div><div class="row" style="margin:0"><button class="p" onclick="openCForm()">+ Add participant</button><button class="b" onclick="exportCategoryCsv()">Export CSV</button><button class="b" onclick="go(\'S4\')">Import Excel</button>'+(isC()?'<button class="b" onclick="go(\'S_ALLOC\')">Allocate evenly</button>':'')+'</div></div>'+
  '<div class="row" style="justify-content:space-between;margin-top:8px"><input placeholder="Search name, college, phone, email..." value="'+esc(S.cSearch||"")+'" oninput="S.cSearch=this.value;render()" style="max-width:340px;flex:1">'+ownerDrop+'</div>'+
  (nSel?'<div class="box" style="margin-top:12px"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><b>'+nSel+' selected'+(mineSel<nSel?' · '+mineSel+' are yours':'')+'</b><div class="row" style="margin:0;flex-wrap:wrap;gap:6px">'+allocBar+'<button class="p" onclick="S.addOpen=!S.addOpen;render()">Add to group</button><button class="b" onclick="excludeSel()">Exclude from campaigns</button><button class="b" onclick="exportSel()">Export</button><button class="b" onclick="S.sel={};render()">Clear</button></div></div>'+(S.addOpen?addPanel():'')+'</div>':'')+
  '<div class="box" style="padding:6px 0 0"><div class="tblwrap"><table><tr><th><input type="checkbox" onchange="selAll(this.checked)"></th><th>Name</th><th>Reach</th><th>Response status</th><th>Groups</th><th>Assigned to</th><th></th></tr>'+
@@ -2383,6 +2387,59 @@ function S12(){
    var canRem=custom&&canEdit(r.owner);
    return '<tr><td><b>'+r.name+'</b></td><td>'+r.col+'</td><td>'+chipFor(r.opt?"O":r.st)+'</td><td class="small">'+r.owner+'</td>'+(custom?'<td style="text-align:right">'+(canRem?'<button class="b" onclick="removeGroupMember(\''+g.key+'\',\''+r.id+'\')">Remove</button>':'')+'</td>':'')+'</tr>';
  }).join("")+'</table>':'<div style="margin-top:16px">'+empty("No members in this group yet",custom?"Click + Add members above or select contacts on the Contacts page to add people.":"Contacts matching this rule will appear automatically.")+'</div>')+'</div></div>'}
+async function exportCategoryCsv(){
+  var tabMap={
+    "All":"all",
+    "Interested":"interested",
+    "Surely Accepted":"surely_accepted",
+    "Need time":"need_time",
+    "Pending":"pending",
+    "Not contacted":"not_contacted",
+    "Not interested":"not_interested",
+    "Opted out":"opted_out",
+    "Unassigned":"unassigned"
+  };
+  var fileMap={
+    "All":"ORCA_All_Participants.csv",
+    "Interested":"ORCA_Interested.csv",
+    "Surely Accepted":"ORCA_Surely_Accepted.csv",
+    "Need time":"ORCA_Need_Time.csv",
+    "Pending":"ORCA_Pending.csv",
+    "Not contacted":"ORCA_Not_Contacted.csv",
+    "Not interested":"ORCA_Not_Interested.csv",
+    "Opted out":"ORCA_Opted_Out.csv",
+    "Unassigned":"ORCA_Unassigned.csv"
+  };
+  var curTab=S.ctab||"All";
+  var params=new URLSearchParams();
+  params.set("tab", tabMap[curTab]||"all");
+  if(S.cOwnerFilter&&S.cOwnerFilter!=="all") params.set("ownerFilter", S.cOwnerFilter);
+  if(S.cSearch&&String(S.cSearch).trim()) params.set("q", String(S.cSearch).trim());
+  try {
+    var headers={};
+    if(ACTIVE_EVENT_ID) headers["X-Event-Id"]=ACTIVE_EVENT_ID;
+    var r=await fetch("/api/contacts/export?"+params.toString(), {method:"GET",credentials:"include",headers:headers});
+    if(!r.ok){
+      var msg="Could not export CSV ("+r.status+")";
+      try{var j=await r.json();if(j&&j.error&&j.error.message)msg=j.error.message;}catch(e){}
+      toast(msg);
+      return;
+    }
+    var blob=await r.blob();
+    var url=URL.createObjectURL(blob);
+    var a=document.createElement("a");
+    a.href=url;
+    a.download=fileMap[curTab]||"ORCA_Contacts.csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast("Exported "+(fileMap[curTab]||"CSV"));
+  } catch(e) {
+    toast("Error exporting CSV: "+e.message);
+  }
+}
+
 async function setContactCategory(id, category){
   try {
     await api("/contacts/"+id+"/category",{method:"PATCH",body:JSON.stringify({category:category})});
