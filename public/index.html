@@ -1666,7 +1666,8 @@ async function refreshActiveEvent() {
           topic: f.topic || "",
           status: f.status === "approved" ? "Approved" : "Draft",
           timesUsed: f.timesUsed || 0,
-          owner: f.approvedByName || "Team"
+          source: f.source || "site",
+          owner: f.approvedByName || f.createdByName || "Team"
         };
       });
     }
@@ -2854,8 +2855,8 @@ function S14(){
  '<div class="box"><div class="h2">Add a question and answer</div><div class="row"><input id="fq" placeholder="Question" style="flex:1"></div><div class="row"><textarea id="fa" style="min-height:64px" placeholder="Answer (official information only)"></textarea></div><div class="row" style="justify-content:space-between"><span class="small">Saved as a draft. Only a coordinator can approve it.</span><button class="p" onclick="addFaq()">Save as draft</button></div></div>'+
  '<div class="box"><table><tr><th>Question</th><th>Answer</th><th>Source</th><th>Status</th><th>Used</th><th></th></tr>'+entries.map(function(f){
    var mine=f.source==="site"?(canEdit(f.owner)):coord;
-   if(S.faqEdit===f.id)return '<tr><td colspan="6"><div class="row"><input id="eq_'+f.id+'" value="'+f.q.replace(/"/g,"&quot;")+'" style="flex:1"></div><div class="row"><textarea id="ea_'+f.id+'" style="min-height:56px">'+f.a+'</textarea></div><div class="row" style="justify-content:flex-end"><button class="b" onclick="S.faqEdit=null;render()">Cancel</button><button class="p" onclick="saveFaq(\''+f.id+'\')">Save</button></div></td></tr>';
-   return '<tr><td><b>'+f.q+'</b></td><td class="small">'+f.a+'</td><td><span class="chip">'+(f.source==="doc"?"Document":"Added on site")+'</span></td><td>'+(f.status==="Approved"?'<span class="chip g">Approved</span>':'<span class="chip">Draft</span>')+'</td><td>'+(f.topic&&S.sugSent[f.topic]?S.sugSent[f.topic]:0)+'</td><td class="row" style="margin:0;justify-content:flex-end">'+
+   if(S.faqEdit===f.id)return '<tr><td colspan="6"><div class="row"><input id="eq_'+f.id+'" value="'+esc(f.q)+'" style="flex:1"></div><div class="row"><textarea id="ea_'+f.id+'" style="min-height:56px">'+esc(f.a)+'</textarea></div><div class="row" style="justify-content:flex-end"><button class="b" onclick="S.faqEdit=null;render()">Cancel</button><button class="p" onclick="saveFaq(\''+f.id+'\')">Save</button></div></td></tr>';
+   return '<tr><td><b>'+esc(f.q)+'</b></td><td class="small">'+esc(f.a)+'</td><td><span class="chip">'+(f.source==="doc"?"Document":"Added on site")+'</span></td><td>'+(f.status==="Approved"?'<span class="chip g">Approved</span>':'<span class="chip">Draft</span>')+'</td><td>'+(f.topic&&S.sugSent[f.topic]?S.sugSent[f.topic]:0)+'</td><td class="row" style="margin:0;justify-content:flex-end">'+
     (f.status!=="Approved"?'<button class="b '+(coord?"":"lock")+'" '+(coord?"":"disabled")+' onclick="approveFaq(\''+f.id+'\')">Approve</button>':'')+
     '<button class="b"'+(mine?"":" disabled")+' onclick="S.faqEdit=\''+f.id+'\';render()">Edit</button>'+
     (S.faqDel===f.id?'<button class="d" onclick="deleteFaq(\''+f.id+'\')">Confirm</button>':'<button class="b"'+(mine?"":" disabled")+' onclick="S.faqDel=\''+f.id+'\';render()">Delete</button>')+'</td></tr>'}).join("")+'</table>'+
@@ -3348,12 +3349,22 @@ function humanReviewPanel(item){
      '</div>');
 }
 
+function approveSuggestedReply(replyId, faqId, contactId){
+ var txt = (S._replyDrafts && S._replyDrafts[replyId]) || "";
+ if (!txt) return;
+ return answerWith(replyId, txt, faqId || null, contactId);
+}
+function editSuggestedReply(replyId){
+ var txt = (S._replyDrafts && S._replyDrafts[replyId]) || "";
+ S.draft = txt;
+ render();
+}
 function v4ReplyPanel(r){
  var st = r.opt ? "O" : r.st;
  var approvedFaqs = (S.faq || []).filter(function(f){ return f.status === "Approved"; });
  var matchedFaq = approvedFaqs.filter(function(f){
    return r.draft_reply && f.a && r.draft_reply.indexOf(f.a) >= 0;
- })[0] || approvedFaqs[0] || null;
+ })[0] || (!r.draft_reply ? approvedFaqs[0] : null) || null;
  var suggestedText = r.draft_reply || (matchedFaq ? matchedFaq.a : "");
  var ansText = r.last_answer || S.answers[r.reply_id] || "";
  var dis = S.hrBusy ? " disabled" : "";
@@ -3380,8 +3391,10 @@ function v4ReplyPanel(r){
  if (st === "Q") {
    if (r.answered && !S.draft) return h + '<p class="small" style="margin-top:10px">Reply sent/queued. Type below to send another follow-up.</p>' + '<div class="row" style="margin-top:8px"><textarea id="rb" style="min-height:64px" placeholder="Write a follow-up reply…">' + esc(S.draft || "") + '</textarea></div><div class="row" style="justify-content:flex-end"><button class="p"' + dis + ' onclick="answerWith(\'' + esc(r.reply_id) + '\',$(\'rb\').value,null,\'' + esc(r.contact_id) + '\')">Send reply</button></div>';
    if (suggestedText) {
+     S._replyDrafts = S._replyDrafts || {};
+     S._replyDrafts[r.reply_id] = suggestedText;
      var faqIdArg = matchedFaq ? "'" + esc(matchedFaq.id) + "'" : "null";
-     h += '<div class="box tint b" style="box-shadow:none;margin-top:12px"><div class="lbl">' + (r.draft_reply ? "Gemini AI Draft Reply" : "Suggested answer · approved FAQ") + '</div><p>' + esc(suggestedText) + '</p><div class="row"><button class="p"' + dis + ' onclick="answerWith(\'' + esc(r.reply_id) + '\',' + JSON.stringify(suggestedText) + ',' + faqIdArg + ',\'' + esc(r.contact_id) + '\')">Approve and send</button><button class="b" onclick="S.draft=' + JSON.stringify(suggestedText) + ';render()">Edit first</button></div></div>';
+     h += '<div class="box tint b" style="box-shadow:none;margin-top:12px"><div class="lbl">' + (r.draft_reply ? "Gemini AI Draft Reply" : "Suggested answer · approved FAQ") + '</div><p>' + esc(suggestedText) + '</p><div class="row"><button class="p"' + dis + ' onclick="approveSuggestedReply(\'' + esc(r.reply_id) + '\',' + faqIdArg + ',\'' + esc(r.contact_id) + '\')">Approve and send</button><button class="b" onclick="editSuggestedReply(\'' + esc(r.reply_id) + '\')">Edit first</button></div></div>';
    }
    return h + '<div class="row" style="margin-top:14px"><textarea id="rb" style="min-height:70px" placeholder="Write a reply to ' + esc(r.name.split(" ")[0]) + '…">' + esc(S.draft || "") + '</textarea></div><div class="row" style="justify-content:flex-end"><button class="p"' + dis + ' onclick="answerWith(\'' + esc(r.reply_id) + '\',$(\'rb\').value,null,\'' + esc(r.contact_id) + '\')">Send reply</button></div>';
  }
@@ -3572,7 +3585,7 @@ function S_RULEBOOK(){
        : '<span class="chip">Only coordinators & heads can upload or remove the rulebook PDF</span>') +
    '</div>' +
    '<div class="box">' +
-     '<div class="row" style="justify-content:space-between;margin-bottom:8px"><div class="h2" style="margin:0">Text Rulebook & AI Knowledge Base</div>' + (coord ? '' : '<span class="chip">Read-only · Coordinators & Heads edit</span>') + '</div>' +
+     '<div class="row" style="justify-content:space-between;margin-bottom:8px"><div class="h2" style="margin:0">FAQs</div>' + (coord ? '' : '<span class="chip">Read-only · Coordinators & Heads edit</span>') + '</div>' +
      '<label class="fl">Rulebook title<input id="rb_title" value="' + esc(S.rulebookTitle || "Event Rulebook") + '"' + (coord ? '' : ' disabled') + ' oninput="S.rulebookTitle=this.value;S.rulebookDirty=true;S.rulebookMsg=\'\';S.rulebookErr=\'\';"></label>' +
      '<label class="fl" style="margin-top:12px">Rulebook rules & AI knowledge base<textarea id="rb_content" style="min-height:260px;font-family:inherit;line-height:1.5" placeholder="Write official rules, schedule, fees, eligibility, prizes, and instructions for the AI assistant…"' + (coord ? '' : ' disabled') + ' oninput="S.rulebookDraft=this.value;S.rulebookDirty=true;S.rulebookMsg=\'\';S.rulebookErr=\'\';">' + esc(S.rulebookDraft || "") + '</textarea></label>' +
      (coord
@@ -3699,7 +3712,7 @@ function nav(){
      ["Overview",[["S2","Dashboard"]]],
      ["Contacts",contactItems],
      ["Campaigns",[["S7","All campaigns"],["S8","New campaign"]]],
-     ["Replies",[["S13","Inbox & Review"],["S14","FAQ & auto-reply"],["S_RULEBOOK","Rulebook"]]],
+     ["Replies",[["S13","Inbox & Review"],["S14","FAQ & auto-reply"],["S_RULEBOOK","FAQs"]]],
      ["Organise",[["S12","Groups"],["S15","Activity log"]]],
      ["Settings",[["S16","Event setup"],["S17","Team"],["S18","Channels & Sheets"],["S_PROFILE","Account & password"]]]
    ];
