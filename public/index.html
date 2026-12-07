@@ -2417,7 +2417,7 @@ async function exportCategoryCsv(){
   if(S.cSearch&&String(S.cSearch).trim()) params.set("q", String(S.cSearch).trim());
   try {
     var headers={};
-    if(ACTIVE_EVENT_ID) headers["X-Event-Id"]=ACTIVE_EVENT_ID;
+    if(ACTIVE) headers["X-Event-Id"]=ACTIVE;
     var r=await fetch("/api/contacts/export?"+params.toString(), {method:"GET",credentials:"include",headers:headers});
     if(!r.ok){
       var msg="Could not export CSV ("+r.status+")";
@@ -2453,7 +2453,7 @@ async function setContactCategory(id, category){
 async function exportGroupCsv(groupId, groupName){
   try {
     var headers = {};
-    if(ACTIVE_EVENT_ID) headers["X-Event-Id"] = ACTIVE_EVENT_ID;
+    if(ACTIVE) headers["X-Event-Id"] = ACTIVE;
     var r = await fetch("/api/groups/" + encodeURIComponent(groupId) + "/export-csv", {
       method: "GET",
       credentials: "include",
