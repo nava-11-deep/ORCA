@@ -60,7 +60,7 @@ async function requireWorker(req, _res, next) {
     if (!match) throw new AppError(401, "WORKER_UNAUTHORIZED", "Worker token required");
     const { rows } = await db.query(
       `SELECT d.id AS device_id, d.event_id, d.user_id, d.status,
-              u.name AS user_name, u.role AS user_role, e.test_mode, e.closed_at
+              u.name AS user_name, u.role AS user_role, em.role AS event_role, e.test_mode, e.closed_at
        FROM orca.whatsapp_devices d
        JOIN orca.users u ON u.id = d.user_id AND u.is_active = true
        JOIN orca.events e ON e.id = d.event_id
@@ -72,7 +72,10 @@ async function requireWorker(req, _res, next) {
     );
     if (!rows.length) throw new AppError(401, "WORKER_UNAUTHORIZED", "Invalid or revoked worker token");
     if (rows[0].closed_at) throw new AppError(403, "EVENT_CLOSED", "This event is closed");
-    req.worker = rows[0];
+    req.worker = {
+      ...rows[0],
+      isAdmin: isAdminRole(rows[0].user_role) || isAdminRole(rows[0].event_role),
+    };
     next();
   } catch (err) {
     next(err);
@@ -233,7 +236,7 @@ async function workerQueueHandler(req, res, next) {
            JOIN orca.contacts c ON c.id = cm.contact_id
            WHERE cm.channel = 'whatsapp' AND cm.status = 'queued'
              AND ca.event_id = $1 AND ca.status = 'sending'
-             AND c.owner_id = $2
+             AND (c.owner_id = $2 OR ($4::boolean AND c.owner_id IS NULL))
              AND c.phone IS NOT NULL AND NOT c.is_opted_out AND NOT c.is_excluded
              AND c.enabled IS TRUE AND c.log_outgoing IS TRUE
              AND c.personal_data_deleted_at IS NULL
@@ -247,7 +250,7 @@ async function workerQueueHandler(req, res, next) {
          FROM picked
          WHERE cm.id = picked.id
          RETURNING cm.id`,
-        [req.worker.event_id, req.worker.user_id, req.worker.device_id]
+        [req.worker.event_id, req.worker.user_id, req.worker.device_id, Boolean(req.worker.isAdmin)]
       );
       let messages = [];
       if (claimed.rows.length) {
@@ -297,7 +300,7 @@ async function workerQueueHandler(req, res, next) {
            JOIN orca.inbound_replies ir ON ir.id = ra.reply_id
            JOIN orca.contacts c ON c.id = ir.contact_id
            WHERE ra.status = 'queued' AND ir.event_id = $1 AND ir.channel = 'whatsapp'
-             AND c.owner_id = $2 AND c.phone IS NOT NULL
+             AND (c.owner_id = $2 OR ($4::boolean AND c.owner_id IS NULL)) AND c.phone IS NOT NULL
              AND NOT c.is_opted_out AND NOT c.is_excluded
              AND c.enabled IS TRUE AND c.log_outgoing IS TRUE
              AND c.personal_data_deleted_at IS NULL
@@ -310,7 +313,7 @@ async function workerQueueHandler(req, res, next) {
          SET worker_device_id = $3, worker_claimed_at = now()
          FROM picked WHERE ra.id = picked.id
          RETURNING ra.id`,
-        [req.worker.event_id, req.worker.user_id, req.worker.device_id]
+        [req.worker.event_id, req.worker.user_id, req.worker.device_id, Boolean(req.worker.isAdmin)]
       );
       let replies = [];
       if (claimedReplies.rows.length) {
@@ -516,9 +519,9 @@ router.post(
            JOIN orca.inbound_replies ir ON ir.id = ra.reply_id
            JOIN orca.contacts c ON c.id = ir.contact_id
            WHERE ra.id = $1 AND ir.event_id = $2
-             AND c.owner_id = $3 AND ra.worker_device_id = $4
+             AND (c.owner_id = $3 OR ($5::boolean AND c.owner_id IS NULL)) AND ra.worker_device_id = $4
            FOR UPDATE OF ra`,
-          [req.params.id, req.worker.event_id, req.worker.user_id, req.worker.device_id]
+          [req.params.id, req.worker.event_id, req.worker.user_id, req.worker.device_id, Boolean(req.worker.isAdmin)]
         );
         if (!current.rows.length) {
           throw new AppError(404, "REPLY_CLAIM_NOT_FOUND", "This reply is no longer assigned to this worker");
@@ -694,9 +697,12 @@ router.post("/worker/inbound/:replyId/auto-reply-result", requireWorker, validat
            ORDER BY created_at DESC LIMIT 1
          ) rc ON true
          WHERE ir.id = $1 AND ir.event_id = $2
-           AND c.owner_id = $3 AND rc.volunteer_id = $3
+           AND (
+             (c.owner_id = $3 AND rc.volunteer_id = $3)
+             OR ($4::boolean AND (c.owner_id IS NULL OR rc.volunteer_id = $3))
+           )
          FOR UPDATE OF ir`,
-        [req.params.replyId, req.worker.event_id, req.worker.user_id]
+        [req.params.replyId, req.worker.event_id, req.worker.user_id, Boolean(req.worker.isAdmin)]
       );
       if (!reply.rows.length) throw new AppError(404, "REPLY_NOT_FOUND", "Reply not found for this worker");
 

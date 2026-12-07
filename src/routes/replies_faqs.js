@@ -431,11 +431,13 @@ router.get("/faqs", requireAuth, requireEvent, async (req, res, next) => {
   try {
     const { rows } = await db.query(
       `SELECT f.id, f.question, f.answer, f.topic, f.status, f.created_at, f.approved_at,
+              f.created_by, cu.name AS created_by_name,
               u.name AS approved_by_name,
               COALESCE(fu.times_used, 0)::int AS times_used
        FROM orca.faqs f
        LEFT JOIN orca.faq_usage fu ON fu.faq_id = f.id
        LEFT JOIN orca.users u ON u.id = f.approved_by
+       LEFT JOIN orca.users cu ON cu.id = f.created_by
        WHERE f.event_id = $1
        ORDER BY f.created_at ASC`,
       [req.event.id]
@@ -448,7 +450,10 @@ router.get("/faqs", requireAuth, requireEvent, async (req, res, next) => {
         answer: f.answer,
         topic: f.topic,
         status: f.status,
+        source: "site",
         timesUsed: f.times_used,
+        createdBy: f.created_by || null,
+        createdByName: f.created_by_name || null,
         approvedByName: f.approved_by_name,
         approvedAt: f.approved_at,
       })),

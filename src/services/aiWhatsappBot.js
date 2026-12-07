@@ -226,7 +226,6 @@ function loadEventPromptConfig(eventName, dbFaqs = [], dbRulebook = "") {
     const lowerEvent = String(eventName || "").toLowerCase();
     matchedFolder =
       folders.find((f) => lowerEvent.includes(f.toLowerCase()) || f.toLowerCase() === lowerEvent) ||
-      folders[0] ||
       null;
   }
 
@@ -334,20 +333,34 @@ async function askGemini(transcript, systemPrompt, options = {}) {
     throw new Error("Primary Gemini API key is missing.");
   }
 
-  try {
-    return await requestGeminiModel(primaryModel, primaryKey, transcript, systemPrompt, fetchFn);
-  } catch (primaryError) {
-    if (!isTemporaryGeminiFailure(primaryError) || !fallbackKey) {
-      throw primaryError;
-    }
-    return await requestGeminiModel(
-      fallbackModel,
-      fallbackKey,
-      transcript,
-      systemPrompt,
-      fetchFn
-    );
+  const attempts = [{ model: primaryModel, key: primaryKey }];
+  if (fallbackModel && fallbackModel !== primaryModel) {
+    attempts.push({ model: fallbackModel, key: primaryKey });
   }
+  if (fallbackKey && fallbackKey !== primaryKey) {
+    attempts.push({ model: fallbackModel || primaryModel, key: fallbackKey });
+  }
+  const extraKeys = Array.isArray(config.gemini.keys) ? config.gemini.keys : [];
+  for (const k of extraKeys) {
+    if (k && k !== primaryKey && k !== fallbackKey) {
+      attempts.push({ model: fallbackModel || primaryModel, key: k });
+    }
+  }
+
+  let lastErr = null;
+  for (let i = 0; i < attempts.length; i += 1) {
+    const { model, key } = attempts[i];
+    try {
+      return await requestGeminiModel(model, key, transcript, systemPrompt, fetchFn);
+    } catch (err) {
+      lastErr = err;
+      const retryable = isTemporaryGeminiFailure(err) || err?.status === 404;
+      if (!retryable || i === attempts.length - 1) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
 }
 
 async function classifyTranscript(transcript, eventConfig, options = {}) {
@@ -483,6 +496,165 @@ function buildAutoReplyText({ categories, classification, incomingText, eventAut
  * using Gemini (or exact STOP rule), writes `orca.reply_classifications` so DB triggers
  * update `orca.contacts.intent` + `contact_category`, and returns structured result.
  */
+const FAQ_STOP_WORDS = new Set([
+  "a", "an", "the", "is", "are", "was", "were", "be", "been", "am", "do", "does", "did",
+  "can", "could", "will", "would", "should", "may", "might", "to", "of", "in", "on", "at",
+  "for", "from", "with", "by", "about", "as", "into", "or", "and", "but", "if", "what",
+  "which", "who", "whom", "whose", "when", "where", "why", "how", "i", "we", "you", "they",
+  "me", "us", "my", "our", "your", "their", "this", "that", "these", "those", "there", "please",
+  "tell", "know", "want", "need", "have", "has", "had", "any", "all",
+]);
+
+const FAQ_SYNONYMS = {
+  reg: "registration",
+  register: "registration",
+  fees: "fee",
+  cost: "fee",
+  charge: "fee",
+  charges: "fee",
+  pricing: "fee",
+  price: "fee",
+  eligible: "eligibility",
+  qualify: "eligibility",
+  qualification: "eligibility",
+  prizes: "prize",
+  reward: "prize",
+  rewards: "prize",
+  winning: "prize",
+  cash: "prize",
+  members: "team",
+  teammates: "team",
+  size: "members",
+  date: "dates",
+  schedule: "dates",
+  deadline: "dates",
+  last: "deadline",
+  venue: "location",
+  place: "location",
+  where: "location",
+  rules: "rulebook",
+  guidelines: "rulebook",
+  certs: "certificate",
+  certificates: "certificate",
+};
+
+function tokenizeForFaq(text) {
+  const cleaned = String(text || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => FAQ_SYNONYMS[w] || w)
+    .filter((w) => w.length > 1 && !FAQ_STOP_WORDS.has(w));
+  return [...new Set(cleaned)];
+}
+
+function isTypoMatch(a, b) {
+  if (a === b) return true;
+  if (a.length >= 4 && b.length >= 4 && (a.startsWith(b) || b.startsWith(a))) return true;
+  if (Math.abs(a.length - b.length) > 1 || Math.min(a.length, b.length) < 4) return false;
+  let diffs = 0;
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i += 1;
+      j += 1;
+    } else {
+      diffs += 1;
+      if (diffs > 1) return false;
+      if (a.length > b.length) i += 1;
+      else if (b.length > a.length) j += 1;
+      else {
+        i += 1;
+        j += 1;
+      }
+    }
+  }
+  if (i < a.length || j < b.length) diffs += 1;
+  return diffs <= 1;
+}
+
+function extractGroundedFaqEntries(dbFaqs = [], dbRulebook = "") {
+  const entries = [];
+  for (const f of dbFaqs || []) {
+    if (f && f.question && f.answer) {
+      entries.push({
+        question: String(f.question).trim(),
+        answer: String(f.answer).trim(),
+        topic: f.topic || "",
+        source: "faq",
+      });
+    }
+  }
+  const rb = String(dbRulebook || "").trim();
+  if (rb) {
+    const qaRegex = /(?:^|\n)\s*(?:Q\d+[\.\):]|Q:|Question\s*\d*[\.\):])\s*(.+?)(?=\n\s*(?:Q\d+[\.\):]|Q:|Question\s*\d*[\.\):]|===)|$)/gis;
+    let m;
+    while ((m = qaRegex.exec(rb)) !== null) {
+      const block = m[1].trim();
+      const lines = block.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+      if (lines.length >= 2) {
+        const q = lines[0].replace(/^A:\s*/i, "").trim();
+        const a = lines.slice(1).join(" ").replace(/^A:\s*/i, "").trim();
+        if (q && a) {
+          entries.push({ question: q, answer: a, topic: "", source: "rulebook" });
+        }
+      } else if (block.includes("?")) {
+        const qIdx = block.indexOf("?");
+        const q = block.slice(0, qIdx + 1).trim();
+        const a = block.slice(qIdx + 1).replace(/^A:\s*/i, "").trim();
+        if (q && a) {
+          entries.push({ question: q, answer: a, topic: "", source: "rulebook" });
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+function findBestFaqMatches(query, entries = [], options = {}) {
+  const minScore = options.minScore ?? 0.34;
+  const maxResults = options.maxResults ?? 3;
+  const qTokens = tokenizeForFaq(query);
+  if (!qTokens.length || !entries.length) return [];
+
+  const scored = [];
+  for (const entry of entries) {
+    const entryQTokens = tokenizeForFaq(entry.question);
+    const entryAllTokens = tokenizeForFaq(`${entry.question} ${entry.topic || ""}`);
+    if (!entryAllTokens.length) continue;
+
+    let qHits = 0;
+    for (const qt of qTokens) {
+      if (entryQTokens.some((et) => isTypoMatch(qt, et))) {
+        qHits += 1;
+      } else if (entryAllTokens.some((et) => isTypoMatch(qt, et))) {
+        qHits += 0.7;
+      }
+    }
+
+    const queryCoverage = qHits / qTokens.length;
+    const entryCoverage = qHits / Math.max(1, entryQTokens.length);
+    const score = queryCoverage * 0.7 + entryCoverage * 0.3;
+    if (score >= minScore) {
+      scored.push({ ...entry, score: Number(score.toFixed(3)) });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, maxResults);
+}
+
+function buildGroundedFaqReply(matches = []) {
+  if (!matches.length) return "";
+  if (matches.length === 1) return matches[0].answer;
+  return matches
+    .slice(0, 2)
+    .map((m) => `${m.question}: ${m.answer}`)
+    .join("\n\n");
+}
+
 async function recordIncomingAndClassify({
   eventId,
   contactId = null,
@@ -610,6 +782,8 @@ async function recordIncomingAndClassify({
 
   const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
   const keywordRulebook = !isStop && isRulebookRequest(cleanBody);
+  const faqEntries = extractGroundedFaqEntries(faqRes.rows, eventRow.rulebook_content || "");
+  const faqMatches = !isStop && !keywordRulebook ? findBestFaqMatches(cleanBody, faqEntries) : [];
   let classification;
   if (isStop) {
     classification = {
@@ -625,6 +799,13 @@ async function recordIncomingAndClassify({
           confidence: 0.95,
           auto_reply: "",
           attachment: "rules",
+        }
+      : faqMatches.length > 0 && faqMatches[0].score >= 0.42
+      ? {
+          categories: ["ANSWER_FAQ"],
+          confidence: Math.min(0.95, 0.72 + faqMatches[0].score * 0.25),
+          auto_reply: buildGroundedFaqReply(faqMatches),
+          attachment: "",
         }
       : {
           categories: ["UNDECIDED"],
@@ -650,9 +831,18 @@ async function recordIncomingAndClassify({
       .map((r) => `${r.speaker}: ${r.body}`)
       .join("\n");
 
+    const faqHintBlock = faqMatches.length
+      ? [
+          "",
+          "TOP MATCHING OFFICIAL FAQ ENTRIES FOR THIS MESSAGE:",
+          ...faqMatches.map((m, idx) => `${idx + 1}. Q: ${m.question}\n   A: ${m.answer}`),
+        ].join("\n")
+      : "";
+
     const transcript = [
       "PREVIOUS CONVERSATION (CONTEXT ONLY - DO NOT CLASSIFY THESE MESSAGES):",
       contextLines || "(none)",
+      faqHintBlock,
       "",
       "NEW MESSAGES TO CLASSIFY (CLASSIFY ONLY THESE MESSAGES):",
       `Student: ${cleanBody}`,
@@ -671,6 +861,21 @@ async function recordIncomingAndClassify({
     if (!classification.confidence || classification.confidence < 0.75) {
       classification.confidence = 0.95;
     }
+  } else if (
+    !isStop &&
+    faqMatches.length > 0 &&
+    faqMatches[0].score >= 0.42 &&
+    (categories.includes("API_FAILURE") ||
+      categories.includes("HUMAN_REVIEW") ||
+      categories.includes("UNDECIDED") ||
+      !String(classification.auto_reply || "").trim())
+  ) {
+    categories = ["ANSWER_FAQ"];
+    classification.confidence = Math.max(
+      Number(classification.confidence || 0),
+      Math.min(0.95, 0.72 + faqMatches[0].score * 0.25)
+    );
+    classification.auto_reply = buildGroundedFaqReply(faqMatches);
   }
   const hasRulebookRequest =
     !isStop &&
@@ -1309,6 +1514,9 @@ module.exports = {
   mapCategoriesToContactCategory,
   isRulebookRequest,
   loadEventPromptConfig,
+  extractGroundedFaqEntries,
+  findBestFaqMatches,
+  buildGroundedFaqReply,
   classifyTranscript,
   buildAutoReplyText,
   recordIncomingAndClassify,
