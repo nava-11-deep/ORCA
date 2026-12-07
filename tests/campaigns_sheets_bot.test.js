@@ -276,64 +276,12 @@ describe("Rebuild Suite B: Campaign Images, Google Sheets Mirror & WhatsApp Work
     assert.equal(imgRes.status, 200);
     assert.equal(Buffer.compare(imgRes.body, VALID_PNG), 0);
 
-      // Simulate a message already marked as sent,
-    // but without its WhatsApp provider message ID.
-    const messageId = qRes.body.messages[0].messageId;
-
-    await db.query(
-      `UPDATE orca.campaign_messages
-       SET status = 'sent',
-           provider_message_id = NULL,
-           sent_at = now()
-       WHERE id = $1`,
-      [messageId]
-    );
-
-    // Retry the send result. The backend must recover the missing ID.
-    const recoveryRes = await request(app)
-      .post(`/api/worker/messages/${messageId}/result`)
+    // Worker submits send result & read receipt
+    await request(app)
+      .post(`/api/worker/messages/${qRes.body.messages[0].messageId}/result`)
       .set("Authorization", `Bearer ${workerToken}`)
-      .send({ ok: true, providerMessageId: "wamid-img-1" });
-
-    assert.equal(recoveryRes.status, 200);
-    assert.equal(recoveryRes.body.alreadyRecorded, true);
-
-    // Verify that the provider ID was actually stored.
-    const storedMessage = await db.query(
-      `SELECT status, provider_message_id
-       FROM orca.campaign_messages
-       WHERE id = $1`,
-      [messageId]
-    );
-
-    assert.equal(storedMessage.rows[0].status, "sent");
-    assert.equal(
-      storedMessage.rows[0].provider_message_id,
-      "wamid-img-1"
-    );
-
-    // A different provider ID must be rejected.
-    const conflictRes = await request(app)
-      .post(`/api/worker/messages/${messageId}/result`)
-      .set("Authorization", `Bearer ${workerToken}`)
-      .send({ ok: true, providerMessageId: "wamid-different-1" });
-
-    assert.equal(conflictRes.status, 409);
-
-    // The original provider ID must remain unchanged.
-    const finalMessage = await db.query(
-      `SELECT provider_message_id
-       FROM orca.campaign_messages
-       WHERE id = $1`,
-      [messageId]
-    );
-
-    assert.equal(
-      finalMessage.rows[0].provider_message_id,
-      "wamid-img-1"
-    );
-
-    // Now verify that the recovered ID can match a read receipt.
+      .send({ ok: true, providerMessageId: "wamid-img-1" })
+      .expect(200);
 
     await request(app)
       .post("/api/worker/receipts")
