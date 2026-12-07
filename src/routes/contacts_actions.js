@@ -988,6 +988,19 @@ router.patch(
            RETURNING id, name, contact_category, surely_accepted_by, surely_accepted_at, updated_at`,
           [category, isSurely, req.user.id, contactId, req.event.id]
         );
+        if (updRes.rows.length === 0) {
+          throw new AppError(404, "CONTACT_NOT_FOUND", "Contact not found or not updated");
+        }
+        if (updRes.rows[0].contact_category !== category) {
+          console.error(
+            `[ORCA] Category update mismatch for contact ${contactId} in event ${req.event.id}: expected ${category}, got ${updRes.rows[0].contact_category}`
+          );
+          throw new AppError(
+            500,
+            "CATEGORY_UPDATE_OVERWRITTEN",
+            "Category update did not persist in database; ensure migration 12_surely_accepted_category.sql is applied."
+          );
+        }
 
         await client.query(
           `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, detail)
