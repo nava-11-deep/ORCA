@@ -1320,6 +1320,7 @@ function normalizeContact(c, allCamps) {
     reach: rch,
     st: st,
     responseStatus: respStatus,
+    contactCategory: c.contact_category || c.contactCategory || "NO_REPLY",
     notes: c.notes || "",
     replied: !!c.intent || !!c.is_opted_out,
     fail: isFail,
