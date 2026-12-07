@@ -9,6 +9,7 @@ const { z } = require("zod");
 const router = express.Router();
 
 const db = require("../db");
+const { syncSureTabForEvent } = require("../services/aiWhatsappBot");
 const { AppError } = require("../middleware/errors");
 const { validate } = require("../middleware/validate");
 const { requireAuth, isAdminRole } = require("../middleware/auth");
@@ -207,6 +208,11 @@ router.post("/events", requireAuth, validate({ body: createEventSchema }), async
       );
 
       return ev;
+    });
+
+    // Requirement 7: Automatically create "<EventName> Sure" tab in Google Sheets (non-blocking)
+    syncSureTabForEvent({ eventId: newEvent.id, eventName: newEvent.name }).catch((err) => {
+      console.error("[ORCA] Auto-create Sure tab in Google Sheets failed:", err.message);
     });
 
     return res.status(201).json({

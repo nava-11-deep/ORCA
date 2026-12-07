@@ -27,18 +27,110 @@ const MODEL_CATEGORIES = [
 ];
 
 function isRulebookRequest(messageText) {
+  const raw = String(messageText || "");
+  const lower = raw.toLowerCase();
+
+  // Explicit document terms
+  if (
+    /\b(rule\s*book|rulebook|rules\s*pdf|guidelines?\s*pdf|competition\s+guidelines?|event\s+guidelines?|competition\s+manual|event\s+manual|technical\s+document|tech\s+doc|handbook|rules\s+and\s+regulations|problem\s*statements?|brochure\s*pdf|rules\s+document)\b/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+
+  // Action + document noun (e.g., "send me the rules", "share guidelines", "get manual")
+  if (
+    /\b(send|share|get|provide|give|need|want|where\s+is|download|attach)\b[\w\s]{0,25}\b(rules|guidelines|manual|handbook|ps)\b/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+
+  // Context-aware "PS" (Problem Statement): avoid postscript "P.S." / "PS:" / "PS,"
+  if (/\bps\b/i.test(raw) && !/\b(?:p\.?\s*s\.?\s*[:,\-]|p\.s\.)/i.test(raw)) {
+    if (
+      /\b(the\s+ps|ps\s+pdf|ps\s+doc(?:ument)?|ps\s+file|ps\s+link|event\s+ps|for\s+ps)\b/i.test(
+        lower
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function detectRequestedRulebookEvent(messageText, currentEventRow, allEvents = []) {
   const lower = String(messageText || "").toLowerCase();
-  return /\b(rule\s*book|rulebook|rules\s*pdf|guidelines?\s*pdf|brochure\s*pdf|send\s+(?:me\s+)?(?:the\s+)?rules|share\s+(?:the\s+)?rules|get\s+(?:the\s+)?rules|what\s+are\s+(?:the\s+)?rules|problem\s*statement\s*pdf|rules\s+document)\b/i.test(
-    lower
+  const currentId = currentEventRow?.id;
+  const currentName = String(currentEventRow?.name || "").trim();
+
+  const matches = [];
+  for (const ev of allEvents || []) {
+    const name = String(ev?.name || "").trim();
+    if (!name || name.length < 2) continue;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(`\\b${escaped}\\b`, "i");
+    if (regex.test(lower)) {
+      matches.push(ev);
+    }
+  }
+
+  const otherMatches = matches.filter((ev) => ev.id !== currentId);
+  const currentMatched = matches.some((ev) => ev.id === currentId);
+
+  if (otherMatches.length === 1 && !currentMatched) {
+    return {
+      status: "other_event",
+      matchedEvent: otherMatches[0],
+      reason: `Participant appears to be asking for another event's document (${otherMatches[0].name}) while in ${currentName || "current event"}.`,
+    };
+  }
+
+  if (otherMatches.length > 1 || (otherMatches.length >= 1 && currentMatched)) {
+    return {
+      status: "ambiguous",
+      matchedEvent: null,
+      reason: `Participant's document request mentions multiple or ambiguous event names (${matches.map((m) => m.name).join(", ")}).`,
+    };
+  }
+
+  return { status: "current_event", matchedEvent: currentEventRow || null, reason: null };
+}
+
+function hasAdditionalQuestion(messageText) {
+  const lower = String(messageText || "").toLowerCase();
+  // Strip common rulebook request phrases to see if a separate question remains
+  const stripped = lower
+    .replace(
+      /\b(can\s+you\s+|could\s+you\s+|please\s+)?(send|share|give|provide|get)\s+(me\s+)?(the\s+)?(rule\s*book|rulebook|ps|problem\s*statements?|guidelines|manual|handbook|rules\s+and\s+regulations|technical\s+document)(\s+pdf)?\b/gi,
+      " "
+    )
+    .trim();
+  if (!stripped) return false;
+  if (/\?/.test(stripped)) return true;
+  return /\b(what|when|where|how|who|why|which|deadline|fee|fees|venue|location|prize|team\s+size|eligibility|register|registration|submit|submission|date|time|schedule)\b/i.test(
+    stripped
   );
 }
 
-function buildRulebookCaption(_geminiAutoReply, eventName) {
-  return `Here is the official rulebook for ${eventName}.`;
+function buildRulebookCaption(geminiAutoReply, eventName) {
+  const reply = String(geminiAutoReply || "").trim();
+  const docLine = `Here is the official rulebook for ${eventName}.`;
+  if (!reply) return docLine;
+  return `${reply}\n\n${docLine}`;
 }
 
 const MESSAGE_CATEGORIES = [...MODEL_CATEGORIES, "API_FAILURE", "NO_REPLY"];
-const CONTACT_CATEGORY_VALUES = ["INTERESTED", "NOT_INTERESTED", "NO_REPLY", "UNDECIDED"];
+const CONTACT_CATEGORY_VALUES = [
+  "INTERESTED",
+  "NOT_INTERESTED",
+  "NO_REPLY",
+  "UNDECIDED",
+  "SURELY_ACCEPTED",
+];
 const CONFIDENCE_MINIMUM = 0.75;
 const MAX_CONTEXT_MESSAGES = 8;
 
@@ -174,6 +266,10 @@ function mapCategoriesToOrcaIntent(categories, existingIntent = null) {
  * ('INTERESTED' | 'NOT_INTERESTED' | 'UNDECIDED' | 'NO_REPLY').
  */
 function mapCategoriesToContactCategory(categories, existingCategory = "") {
+  // Human-assigned SURELY_ACCEPTED must NEVER be overwritten by AI classification
+  if (existingCategory === "SURELY_ACCEPTED") {
+    return "SURELY_ACCEPTED";
+  }
   const list = Array.isArray(categories) ? categories : [];
   if (
     list.includes("REQUEST_RULEBOOK") &&
@@ -417,11 +513,9 @@ async function classifyTranscript(transcript, eventConfig, options = {}) {
       const askedForRulebook =
         categories.includes("REQUEST_RULEBOOK") || parsed.attachment === "rules";
 
-      // When requesting the rulebook, suppress ANSWER_FAQ and clear raw auto_reply text
-      // so internal prompt/FAQ instructions (e.g. "full rulebook is available as a PDF") never leak.
       const normalizedCategories = askedForRulebook
         ? [
-            ...categories.filter((c) => c !== "ANSWER_FAQ"),
+            ...categories,
             ...(categories.includes("REQUEST_RULEBOOK") ? [] : ["REQUEST_RULEBOOK"]),
           ]
         : categories;
@@ -430,7 +524,6 @@ async function classifyTranscript(transcript, eventConfig, options = {}) {
         categories: normalizedCategories,
         confidence: confNormalized,
         auto_reply:
-          !askedForRulebook &&
           normalizedCategories.includes("ANSWER_FAQ") &&
           typeof parsed.auto_reply === "string"
             ? parsed.auto_reply.trim()
@@ -783,7 +876,7 @@ async function recordIncomingAndClassify({
   const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
   const keywordRulebook = !isStop && isRulebookRequest(cleanBody);
   const faqEntries = extractGroundedFaqEntries(faqRes.rows, eventRow.rulebook_content || "");
-  const faqMatches = !isStop && !keywordRulebook ? findBestFaqMatches(cleanBody, faqEntries) : [];
+  const faqMatches = !isStop ? findBestFaqMatches(cleanBody, faqEntries) : [];
   let classification;
   if (isStop) {
     classification = {
@@ -880,18 +973,47 @@ async function recordIncomingAndClassify({
   const hasRulebookRequest =
     !isStop &&
     (categories.includes("REQUEST_RULEBOOK") || classification.attachment === "rules");
+
+  // Requirement 2: Verify requested event for rulebook requests
+  let rulebookEventCheck = { status: "current_event", matchedEvent: eventRow, reason: null };
   if (hasRulebookRequest) {
-    // Suppress ANSWER_FAQ so only the rulebook auto-reply & PDF delivery execute
-    categories = categories.filter((c) => c !== "ANSWER_FAQ");
+    const allEventsRes = await dbPool.query(`SELECT id, name FROM orca.events`);
+    rulebookEventCheck = detectRequestedRulebookEvent(cleanBody, eventRow, allEventsRes.rows);
+  }
+  const isWrongOrAmbiguousEvent =
+    hasRulebookRequest &&
+    (rulebookEventCheck.status === "other_event" || rulebookEventCheck.status === "ambiguous");
+
+  // Requirement 3: Combined question + rulebook request
+  if (
+    hasRulebookRequest &&
+    !isWrongOrAmbiguousEvent &&
+    faqMatches.length > 0 &&
+    faqMatches[0].score >= 0.42 &&
+    !String(classification.auto_reply || "").trim()
+  ) {
+    if (!categories.includes("ANSWER_FAQ")) {
+      categories.push("ANSWER_FAQ");
+    }
+    classification.auto_reply = buildGroundedFaqReply(faqMatches);
+  }
+
+  const unansweredCombinedQuestion =
+    hasRulebookRequest &&
+    !isWrongOrAmbiguousEvent &&
+    hasAdditionalQuestion(cleanBody) &&
+    !String(classification.auto_reply || "").trim();
+
+  if (hasRulebookRequest) {
     if (!categories.includes("REQUEST_RULEBOOK")) {
       categories.push("REQUEST_RULEBOOK");
     }
   }
   const rulebookPdfUrl = eventRow.rulebook_pdf_url || null;
   const rulebookPdfFilename = eventRow.rulebook_pdf_filename || "Rulebook.pdf";
-  const missingRulebookFallback = hasRulebookRequest && !rulebookPdfUrl;
+  const missingRulebookFallback = hasRulebookRequest && !isWrongOrAmbiguousEvent && !rulebookPdfUrl;
 
-  if (missingRulebookFallback && !categories.includes("HUMAN_REVIEW")) {
+  if ((missingRulebookFallback || isWrongOrAmbiguousEvent || unansweredCombinedQuestion) && !categories.includes("HUMAN_REVIEW")) {
     categories.push("HUMAN_REVIEW");
   }
 
@@ -916,6 +1038,8 @@ async function recordIncomingAndClassify({
   const needsHumanReview =
     !isStop &&
     (missingRulebookFallback ||
+      isWrongOrAmbiguousEvent ||
+      unansweredCombinedQuestion ||
       categories.some((c) =>
         ["HUMAN_REVIEW", "API_FAILURE", "UNDECIDED", "EXTRA_INFO_NEEDED"].includes(c)
       ) ||
@@ -923,7 +1047,8 @@ async function recordIncomingAndClassify({
   const reviewStatus = needsHumanReview ? "pending" : "resolved";
   const confInt = deriveConfidenceInt(classification.confidence);
 
-  const shouldSendRulebookPdf = hasRulebookRequest && Boolean(rulebookPdfUrl) && !contact.is_opted_out;
+  const shouldSendRulebookPdf =
+    hasRulebookRequest && !isWrongOrAmbiguousEvent && Boolean(rulebookPdfUrl) && !contact.is_opted_out;
   const shouldQueueRulebookPdf = shouldSendRulebookPdf && !deferAutoReply;
   const rulebookCaption = shouldSendRulebookPdf
     ? buildRulebookCaption(classification.auto_reply, eventRow.name)
@@ -948,8 +1073,12 @@ async function recordIncomingAndClassify({
         eventAutoReply: eventRow.auto_reply_enabled && !eventRow.test_mode,
       });
 
-  const draftNote = missingRulebookFallback
+  const draftNote = isWrongOrAmbiguousEvent
+    ? rulebookEventCheck.reason
+    : missingRulebookFallback
     ? "Contact requested rulebook, but no rulebook PDF is uploaded for this event"
+    : unansweredCombinedQuestion
+    ? `Rulebook attached, but participant also asked a question that could not be answered from FAQs: "${cleanBody}"`
     : shouldSendRulebookPdf
     ? rulebookCaption
     : classification.auto_reply || autoReplyText || null;
@@ -1238,6 +1367,82 @@ async function replaceEventRows({ sheets, spreadsheetId, title, headers, eventId
   return rows.length;
 }
 
+function buildSureTabTitle(eventName, usedTitles = new Set(), fallbackSuffix = "") {
+  const base = String(eventName || "Event").trim() || "Event";
+  // Reserve 5 chars for " Sure" so total stays within Google Sheets 100-char limit
+  const maxBase = 85;
+  const trimmedBase = base.length > maxBase ? base.slice(0, maxBase).trim() : base;
+  return sanitizeSheetTitle(`${trimmedBase} Sure`, usedTitles, fallbackSuffix);
+}
+
+const SURE_TAB_HEADERS = [
+  "Participant ID",
+  "Name",
+  "Phone",
+  "Email",
+  "College",
+  "Owner",
+  "Surely Accepted At",
+  "Updated At",
+];
+
+async function syncSureTabForEvent({
+  dbPool = defaultDb,
+  eventId,
+  eventName = null,
+  sheetsClientOverride = null,
+} = {}) {
+  if (!eventId) return { configured: false, synced: false, reason: "missing_event_id" };
+  const client = sheetsClientOverride || createSheetsClient();
+  if (!client) return { configured: false, synced: false, reason: "not_configured" };
+
+  const { sheets, spreadsheetId } = client;
+  let resolvedName = eventName;
+  if (!resolvedName) {
+    const evRes = await dbPool.query("SELECT name FROM orca.events WHERE id = $1", [eventId]);
+    if (evRes.rows.length === 0) return { configured: true, synced: false, reason: "event_not_found" };
+    resolvedName = evRes.rows[0].name;
+  }
+
+  const tabTitle = buildSureTabTitle(resolvedName, new Set(), String(eventId).slice(0, 6));
+  await ensureTabsExist({ sheets, spreadsheetId, titles: [tabTitle] });
+
+  const contactsRes = await dbPool.query(
+    `SELECT c.id, c.name, c.phone, c.email, c.college,
+            COALESCE(u.name, 'Unassigned') AS owner_name,
+            c.surely_accepted_at, c.updated_at
+     FROM orca.contacts c
+     LEFT JOIN orca.users u ON u.id = c.owner_id
+     WHERE c.event_id = $1
+       AND c.contact_category = 'SURELY_ACCEPTED'
+       AND c.is_excluded = FALSE
+       AND c.personal_data_deleted_at IS NULL
+     ORDER BY c.surely_accepted_at DESC NULLS LAST, c.name ASC`,
+    [eventId]
+  );
+
+  const rows = contactsRes.rows.map((c) => [
+    c.id,
+    c.name || "",
+    c.phone || "",
+    c.email || "",
+    c.college || "",
+    c.owner_name || "",
+    c.surely_accepted_at ? formatTimestamp(c.surely_accepted_at) : "",
+    formatTimestamp(c.updated_at),
+  ]);
+
+  const rowsWritten = await replaceTabRows({
+    sheets,
+    spreadsheetId,
+    title: tabTitle,
+    headers: SURE_TAB_HEADERS,
+    rows,
+  });
+
+  return { configured: true, synced: true, tabTitle, rowsWritten };
+}
+
 async function syncAllToGoogleSheets({
   eventId = null,
   triggeredBy = null,
@@ -1513,6 +1718,9 @@ module.exports = {
   mapCategoriesToOrcaIntent,
   mapCategoriesToContactCategory,
   isRulebookRequest,
+  detectRequestedRulebookEvent,
+  hasAdditionalQuestion,
+  buildRulebookCaption,
   loadEventPromptConfig,
   extractGroundedFaqEntries,
   findBestFaqMatches,
@@ -1523,4 +1731,6 @@ module.exports = {
   createSheetsClient,
   syncWithGoogleSheet,
   syncAllToGoogleSheets,
+  buildSureTabTitle,
+  syncSureTabForEvent,
 };

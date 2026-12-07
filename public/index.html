@@ -186,7 +186,7 @@ tr:hover td{background:var(--tint)}
 </style></head>
 <body>
 <!-- ORCA prototype (full view). Structure: top bar (logo, test mode pill, event name, role and theme switch), sidebar (event, pages, sign out), main area (the current page). Data is saved in the browser. The script at the bottom holds all the logic; each function has a comment above it. -->
-<header class="top"><span class="logo">ORCA</span><span class="test" id="testPill">Test mode · no real messages</span><span class="ev">Tech Fest 2026 · 14 Nov</span><span id="rolebar"></span></header>
+<header class="top"><span class="logo" style="display:inline-flex;align-items:center;gap:8px"><img src="/orca-logo.jpg" alt="ORCA logo" style="height:28px;width:28px;object-fit:contain;border-radius:6px;background:#fff;padding:1px">ORCA</span><span class="test" id="testPill">Test mode · no real messages</span><span class="ev">Tech Fest 2026 · 14 Nov</span><span id="rolebar"></span></header>
 <div class="shell" id="shellEl"><nav id="nav"></nav><main id="main"></main></div>
 <div id="overlay"></div>
 <div class="toast" id="toast"></div>
@@ -602,7 +602,7 @@ function S6(){
 function S1(){
  var A=S.auth;
  var em=A.email||"",pw=A.pw||"";
- var head='<div style="text-align:center;margin-bottom:22px"><div class="logo" style="color:var(--ink);font-size:22px">ORCA</div><div class="small" style="margin-top:6px">Event outreach, with people in control</div></div>';
+ var head='<div style="text-align:center;margin-bottom:22px"><img src="/orca-logo.jpg" alt="ORCA logo" style="height:64px;width:64px;object-fit:contain;border-radius:12px;background:#fff;padding:2px;margin-bottom:8px"><div class="logo" style="color:var(--ink);font-size:22px">ORCA</div><div class="small" style="margin-top:6px">Event outreach, with people in control</div></div>';
  var body;
  if(A.mode==="forgot"){
   body='<div class="h2" style="font-size:20px">Reset your password</div><p class="small">Enter the email you use for ORCA. We will send a reset link.</p>'+
@@ -964,7 +964,7 @@ function S12(){
  '<div class="row" style="margin:12px 4px 4px"><input id="newg2" placeholder="New group name" style="flex:1"><button class="b" onclick="S.groups.push({key:\'g\'+(S.groups.length+1),name:$(\'newg2\').value||\'Untitled\'});S.members[\'g\'+S.groups.length]=[];render()">Create</button></div></div>'+
  '<div class="box"><div class="h2" style="font-size:18px">'+g.name+'</div><span class="chip bl">'+g.kind+'</span> <span class="small">Rule: '+g.rule+'</span>'+
  '<div class="grid" style="margin:16px 0">'+stat("Members",ids.length,"")+stat("Can receive",ids.filter(function(i){return reachOK(R(i),null)&&!R(i).opt}).length,"reachable on a channel")+'</div>'+
- '<div class="row"><button class="p" onclick="S.aud={type:\'group\',key:\''+g.key+'\'};S.ch=null;go(\'S8\')">Create campaign from this group</button></div>'+
+ '<div class="row"><button class="p" onclick="S.aud={type:\'group\',key:\''+g.key+'\'};S.ch=null;go(\'S8\')">Create campaign from this group</button><button class="b" onclick="exportGroupCsv(\''+g.key+'\',\''+String(g.name||"").replace(/'/g,"\\'")+'\')">Export CSV</button></div>'+
  '<table style="margin-top:12px"><tr><th>Name</th><th>College</th><th>Status</th></tr>'+ids.slice(0,50).map(function(i){var r=R(i);return '<tr><td><b>'+r.name+'</b></td><td>'+r.col+'</td><td>'+chipFor(r.opt?"O":r.st)+'</td></tr>'}).join("")+'</table></div></div>';
 }
 
@@ -2113,6 +2113,7 @@ function S3(){
  var tabs=[
   ["All",rows.length],
   ["Interested",cntResp("INTERESTED")],
+  ["Surely Accepted",rows.filter(function(r){return !r.opt&&r.contactCategory==="SURELY_ACCEPTED"}).length],
   ["Need time",cntResp("NEED_TIME_TO_DECIDE")],
   ["Pending",cntResp("PENDING")],
   ["Not contacted",cntResp("NOT_CONTACTED")],
@@ -2123,6 +2124,7 @@ function S3(){
  var q=String(S.cSearch||"").trim().toLowerCase();
  var list=rows.filter(function(r){
   if(S.ctab==="Interested"&&(r.opt||r.responseStatus!=="INTERESTED")) return false;
+  else if(S.ctab==="Surely Accepted"&&(r.opt||r.contactCategory!=="SURELY_ACCEPTED")) return false;
   else if(S.ctab==="Need time"&&(r.opt||r.responseStatus!=="NEED_TIME_TO_DECIDE")) return false;
   else if(S.ctab==="Pending"&&(r.opt||r.responseStatus!=="PENDING")) return false;
   else if(S.ctab==="Not contacted"&&(r.opt||r.responseStatus!=="NOT_CONTACTED")) return false;
@@ -2376,11 +2378,52 @@ function S12(){
  '<div class="box"><div class="row" style="justify-content:space-between"><div><div class="h2" style="font-size:18px;margin:0">'+(S.gEdit===g.key?'<input id="gr_name" value="'+g.name.replace(/"/g,"&quot;")+'">':g.name)+'</div><span class="chip bl">'+g.kind+'</span> <span class="small">Rule: '+g.rule+(custom&&g.owner?' · Owner: '+g.owner:'')+'</span></div>'+
  '<div class="row" style="margin:0">'+(custom?'<button class="p" onclick="openGroupAddModal(\''+g.key+'\')">+ Add members</button>':'')+(own?(S.gEdit===g.key?'<button class="p" onclick="saveGroup(\''+g.key+'\')">Save name</button><button class="b" onclick="S.gEdit=null;render()">Cancel</button>':'<button class="b" onclick="S.gEdit=\''+g.key+'\';render()">Rename</button>')+(S.gDel===g.key?'<button class="d" onclick="deleteGroup(\''+g.key+'\')">Confirm delete</button>':'<button class="b" onclick="S.gDel=\''+g.key+'\';render()">Delete</button>'):'')+'</div></div>'+
  '<div class="grid" style="margin:16px 0">'+stat("Members",memberDisplayCount,"")+stat("Can receive",reachableCount,"reachable on a channel")+'</div>'+
- '<div class="row"><button class="p" onclick="S.aud={type:\'group\',key:\''+g.key+'\'};S.ch=null;go(\'S8\')">Create campaign from this group</button></div>'+
+ '<div class="row"><button class="p" onclick="S.aud={type:\'group\',key:\''+g.key+'\'};S.ch=null;go(\'S8\')">Create campaign from this group</button><button class="b" onclick="exportGroupCsv(\''+g.key+'\',\''+String(g.name||"").replace(/'/g,"\\'")+'\')">Export CSV</button></div>'+
  (listMembers.length?'<table style="margin-top:12px"><tr><th>Name</th><th>College</th><th>Status</th><th>Owner</th>'+(custom?'<th></th>':'')+'</tr>'+listMembers.slice(0,60).map(function(r){
    var canRem=custom&&canEdit(r.owner);
    return '<tr><td><b>'+r.name+'</b></td><td>'+r.col+'</td><td>'+chipFor(r.opt?"O":r.st)+'</td><td class="small">'+r.owner+'</td>'+(custom?'<td style="text-align:right">'+(canRem?'<button class="b" onclick="removeGroupMember(\''+g.key+'\',\''+r.id+'\')">Remove</button>':'')+'</td>':'')+'</tr>';
  }).join("")+'</table>':'<div style="margin-top:16px">'+empty("No members in this group yet",custom?"Click + Add members above or select contacts on the Contacts page to add people.":"Contacts matching this rule will appear automatically.")+'</div>')+'</div></div>'}
+async function setContactCategory(id, category){
+  try {
+    await api("/contacts/"+id+"/category",{method:"PATCH",body:JSON.stringify({category:category})});
+    await refreshActiveEvent();
+    toast(category==="SURELY_ACCEPTED"?"Marked as Surely Accepted":"Updated category");
+  } catch (e) {
+    toast("Error updating category: "+e.message);
+  }
+}
+
+async function exportGroupCsv(groupId, groupName){
+  try {
+    var headers = {};
+    if(ACTIVE_EVENT_ID) headers["X-Event-Id"] = ACTIVE_EVENT_ID;
+    var r = await fetch("/api/groups/" + encodeURIComponent(groupId) + "/export-csv", {
+      method: "GET",
+      credentials: "include",
+      headers: headers
+    });
+    if(!r.ok){
+      var msg = "Could not export CSV (" + r.status + ")";
+      try { var j = await r.json(); if(j && j.error && j.error.message) msg = j.error.message; } catch(e){}
+      toast(msg);
+      return;
+    }
+    var blob = await r.blob();
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    var safe = String(groupName || "group").replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "group";
+    a.download = safe + "-participants.csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast("CSV exported");
+  } catch (e) {
+    toast("Error exporting CSV: " + e.message);
+  }
+}
+
 async function newGroup2(){
  var n=(($("newg2")||{}).value||"").trim();
  if(!n){toast("Type a group name first");return}
@@ -2509,7 +2552,7 @@ async function evDelete(id){
 /* ---------- login & password management ---------- */
 function S1(){
  var A=S.auth,em=A.email||"";
- var head='<div style="text-align:center;margin-bottom:22px"><div class="logo" style="color:var(--ink);font-size:22px;justify-content:center">ORCA</div><div class="small" style="margin-top:6px">Event outreach, with people in control</div></div>';
+ var head='<div style="text-align:center;margin-bottom:22px"><img src="/orca-logo.jpg" alt="ORCA logo" style="height:64px;width:64px;object-fit:contain;border-radius:12px;background:#fff;padding:2px;margin-bottom:8px"><div class="logo" style="color:var(--ink);font-size:22px;justify-content:center">ORCA</div><div class="small" style="margin-top:6px">Event outreach, with people in control</div></div>';
  var body;
  if(A.mode==="forgot"){
    body='<div class="h2" style="font-size:20px">Admin-assisted password reset</div>'+
