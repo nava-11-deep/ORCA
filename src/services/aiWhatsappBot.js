@@ -1005,6 +1005,11 @@ async function recordIncomingAndClassify({
     !String(classification.auto_reply || "").trim();
 
   if (hasRulebookRequest) {
+    if (!hasAdditionalQuestion(cleanBody)) {
+      // Pure rulebook request: suppress ANSWER_FAQ and clear raw auto_reply so internal prompt notes never leak
+      categories = categories.filter((c) => c !== "ANSWER_FAQ");
+      classification.auto_reply = "";
+    }
     if (!categories.includes("REQUEST_RULEBOOK")) {
       categories.push("REQUEST_RULEBOOK");
     }
