@@ -869,4 +869,86 @@ router.delete("/contacts/:id", requireAuth, requireEvent, async (req, res, next)
   }
 });
 
+/**
+ * PATCH /api/contacts/:id/category
+ * Human-only participant category assignment (including SURELY_ACCEPTED).
+ * AI classification never calls this endpoint and cannot assign SURELY_ACCEPTED.
+ */
+router.patch(
+  "/contacts/:id/category",
+  requireAuth,
+  requireEvent,
+  validate({
+    body: z.object({
+      category: z.enum(["INTERESTED", "NOT_INTERESTED", "NO_REPLY", "UNDECIDED", "SURELY_ACCEPTED"]),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      const contactId = req.params.id;
+      if (!UUID_REGEX.test(contactId)) {
+        throw new AppError(404, "CONTACT_NOT_FOUND", "Contact not found");
+      }
+      const { category } = req.body;
+      const isCoord = req.event.isAdmin;
+
+      const updated = await db.withTransaction(async (client) => {
+        const curRes = await client.query(
+          `SELECT id, name, owner_id, contact_category
+           FROM orca.contacts
+           WHERE id = $1 AND event_id = $2`,
+          [contactId, req.event.id]
+        );
+        if (curRes.rows.length === 0) {
+          throw new AppError(404, "CONTACT_NOT_FOUND", "Contact not found");
+        }
+        const contact = curRes.rows[0];
+        if (!isCoord && contact.owner_id !== req.user.id) {
+          throw new AppError(403, "FORBIDDEN", "You can only categorize your own assigned contacts");
+        }
+
+        const isSurely = category === "SURELY_ACCEPTED";
+        const updRes = await client.query(
+          `UPDATE orca.contacts
+           SET contact_category = $1,
+               surely_accepted_by = CASE WHEN $2::boolean THEN $3::uuid ELSE NULL END,
+               surely_accepted_at = CASE WHEN $2::boolean THEN NOW() ELSE NULL END,
+               updated_at = NOW()
+           WHERE id = $4 AND event_id = $5
+           RETURNING id, name, contact_category, surely_accepted_by, surely_accepted_at, updated_at`,
+          [category, isSurely, req.user.id, contactId, req.event.id]
+        );
+
+        await client.query(
+          `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, detail)
+           VALUES ($1, $2, $3, 'status', $4)`,
+          [
+            req.event.id,
+            req.user.id,
+            req.user.name,
+            `Set category of “${contact.name}” to ${category} (previous: ${contact.contact_category || "none"})`,
+          ]
+        );
+
+        return {
+          row: updRes.rows[0],
+          wasSurely: contact.contact_category === "SURELY_ACCEPTED",
+          isSurely,
+        };
+      });
+
+      if (updated.isSurely || updated.wasSurely) {
+        const { syncSureTabForEvent } = require("../services/aiWhatsappBot");
+        syncSureTabForEvent({ eventId: req.event.id }).catch((err) => {
+          console.error("[ORCA] Sure tab sync failed:", err.message);
+        });
+      }
+
+      return res.status(200).json({ ok: true, contact: updated.row });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 module.exports = router;

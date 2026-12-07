@@ -214,6 +214,93 @@ router.get("/groups/:id", requireAuth, requireEvent, async (req, res, next) => {
   }
 });
 
+function sanitizeCsvCell(value) {
+  let str = value === null || value === undefined ? "" : String(value);
+  // Prevent spreadsheet formula injection
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildGroupCsv(groupName, members) {
+  const headers = [
+    "Name",
+    "Phone",
+    "Email",
+    "College/Organisation",
+    "Group",
+    "Response Status",
+    "Intent",
+    "Category",
+    "Owner",
+  ];
+  const rows = [headers.map(sanitizeCsvCell).join(",")];
+  for (const m of members) {
+    rows.push(
+      [
+        m.name || "",
+        m.phone || "",
+        m.email || "",
+        m.college || "",
+        groupName || "",
+        m.response_status || "",
+        m.intent || "",
+        m.contact_category || "",
+        m.owner_name || "",
+      ]
+        .map(sanitizeCsvCell)
+        .join(",")
+    );
+  }
+  return rows.join("\r\n");
+}
+
+/**
+ * GET /api/groups/:id/export-csv
+ * Exports permitted, non-excluded participants of a single group as CSV.
+ */
+router.get("/groups/:id/export-csv", requireAuth, requireEvent, async (req, res, next) => {
+  try {
+    const groupId = req.params.id;
+    if (!UUID_REGEX.test(groupId)) {
+      throw new AppError(404, "GROUP_NOT_FOUND", "Group not found");
+    }
+    const isCoord = req.event.isAdmin;
+
+    const groupRes = await db.query(
+      `SELECT g.id, g.name, g.kind, g.rule_key, g.created_by
+       FROM orca.groups g
+       WHERE g.id = $1 AND g.event_id = $2`,
+      [groupId, req.event.id]
+    );
+    if (groupRes.rows.length === 0) {
+      throw new AppError(404, "GROUP_NOT_FOUND", "Group not found");
+    }
+    const group = groupRes.rows[0];
+    const members = await fetchGroupMembers(group, req.user.id, isCoord);
+    const permittedMembers = members.filter((m) => !m.is_excluded && !m.is_deleted);
+
+    const csv = buildGroupCsv(group.name, permittedMembers);
+    const safeName =
+      String(group.name || "group")
+        .replace(/[^a-zA-Z0-9_-]+/g, "_")
+        .replace(/^_+|_+$/g, "") || "group";
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${safeName}-participants.csv"`
+    );
+    return res.status(200).send(csv);
+  } catch (err) {
+    next(err);
+  }
+});
+
 /**
  * POST /api/groups
  * Creates a static group.
