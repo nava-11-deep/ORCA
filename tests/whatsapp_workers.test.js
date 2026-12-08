@@ -474,4 +474,66 @@ describe("Phase 3: local WhatsApp worker pairing and inbound processing", () => 
     assert.equal(validRbRes.reviewStatus, "resolved");
     assert.ok(validRbRes.autoReplyAttachment);
   });
+
+  test("mixed multi-question + rulebook request persists Human Review draft_reply and queues exactly one rulebook PDF", async () => {
+    await db.query(
+      "UPDATE orca.events SET test_mode = false, auto_reply_enabled = true, rulebook_pdf_url = 'https://example.com/rules.pdf', rulebook_pdf_filename = 'Rules.pdf' WHERE id = $1",
+      [fixture.event.id]
+    );
+    await db.query(
+      `INSERT INTO orca.faqs (event_id, question, answer, topic, status, approved_by, approved_at)
+       VALUES ($1, 'When is the event?', 'The event is on 15 January.', 'date', 'approved', $2, now())`,
+      [fixture.event.id, fixture.coordinator.id]
+    );
+    const { recordIncomingAndClassify } = require("../src/services/aiWhatsappBot");
+
+    const msgBody = "When is the event? Is accommodation available? Please send the rulebook.";
+    const res1 = await recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: testContact.id,
+      body: msgBody,
+      externalMessageId: "multi-q-rb-001",
+      dbPool: db,
+      geminiOptions: { skipGemini: true },
+    });
+
+    assert.equal(res1.reviewStatus, "pending");
+    assert.ok(res1.categories.includes("HUMAN_REVIEW"));
+    assert.ok(res1.categories.includes("REQUEST_RULEBOOK"));
+
+    const rcRes = await db.query(
+      `SELECT rc.review_status, rc.draft_reply
+       FROM orca.reply_classifications rc
+       JOIN orca.inbound_replies ir ON ir.id = rc.reply_id
+       WHERE ir.event_id = $1 AND ir.external_message_id = $2`,
+      [fixture.event.id, "multi-q-rb-001"]
+    );
+    assert.equal(rcRes.rows.length, 1);
+    assert.equal(rcRes.rows[0].review_status, "pending");
+    assert.match(rcRes.rows[0].draft_reply, /The event is on 15 January\./);
+    assert.match(rcRes.rows[0].draft_reply, /Is accommodation available/);
+
+    const raRes = await db.query(
+      `SELECT ra.body, ra.media_type, ra.media_url
+       FROM orca.reply_answers ra
+       JOIN orca.inbound_replies ir ON ir.id = ra.reply_id
+       WHERE ir.event_id = $1 AND ir.external_message_id = $2`,
+      [fixture.event.id, "multi-q-rb-001"]
+    );
+    assert.equal(raRes.rows.length, 1);
+    assert.equal(raRes.rows[0].media_type, "document");
+    assert.equal(raRes.rows[0].media_url, "https://example.com/rules.pdf");
+    assert.ok(!raRes.rows[0].body.includes("15 January"));
+
+    // Reprocessing same external_message_id does not duplicate
+    const res2 = await recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: testContact.id,
+      body: msgBody,
+      externalMessageId: "multi-q-rb-001",
+      dbPool: db,
+      geminiOptions: { skipGemini: true },
+    });
+    assert.equal(res2.duplicate, true);
+  });
 });

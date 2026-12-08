@@ -3491,7 +3491,7 @@ function v4ReplyPanel(r){
 
  if (st === "Q") {
    if (r.answered && !S.draft) return h + '<p class="small" style="margin-top:10px">Reply sent/queued. Type below to send another follow-up.</p>' + '<div class="row" style="margin-top:8px"><textarea id="rb" style="min-height:64px" placeholder="Write a follow-up reply…">' + esc(S.draft || "") + '</textarea></div><div class="row" style="justify-content:flex-end"><button class="p"' + dis + ' onclick="answerWith(\'' + esc(r.reply_id) + '\',$(\'rb\').value,null,\'' + esc(r.contact_id) + '\')">Send reply</button></div>';
-   if (suggestedText) {
+   if (r.draft_reply && suggestedText) {
      S._replyDrafts = S._replyDrafts || {};
      S._replyDrafts[r.reply_id] = suggestedText;
      var faqIdArg = matchedFaq ? "'" + esc(matchedFaq.id) + "'" : "null";

@@ -565,6 +565,94 @@ function isUncertainOrPlaceholderReply(text) {
   );
 }
 
+function extractSubQuestions(messageText) {
+  const raw = String(messageText || "").trim();
+  if (!raw) return [];
+
+  // Strip standalone rulebook-request clauses so rulebook delivery is handled independently
+  const withoutRulebook = raw
+    .replace(
+      /\b(can\s+you\s+|could\s+you\s+|please\s+|also\s+)?(send|share|give|provide|get)\s+(me\s+)?(the\s+)?(rule\s*book|rulebook|ps|problem\s*statements?|guidelines|manual|handbook|rules\s+and\s+regulations|technical\s+document)(\s+pdf)?\b/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!withoutRulebook) return [];
+
+  // Split on '?', newlines, or ',/and/also' before a new question starter
+  const parts = withoutRulebook
+    .split(/\?+|\n+|(?:,\s*|\s+(?:and|also)\s+)(?=(?:what|when|where|how|who|why|which|is|are|can|could|will|do|does)\b)/i)
+    .map((s) => s.replace(/^[,;.\s]+|[,;.\s]+$/g, "").trim())
+    .filter((s) => s.length >= 4);
+
+  return parts;
+}
+
+async function processMultiQuestionMessage({
+  subQuestions,
+  faqEntries,
+  eventRow,
+  skipGemini,
+  geminiOptions,
+}) {
+  const results = [];
+  for (const q of subQuestions) {
+    const qMatches = findBestFaqMatches(q, faqEntries);
+    const verification = await verifyAnswerGrounding({
+      question: q,
+      faqMatches: qMatches,
+      allFaqEntries: faqEntries,
+      rulebookContent: eventRow.rulebook_content || "",
+      options: skipGemini ? {} : geminiOptions,
+    });
+    const answer = verification.supported
+      ? verification.matchedFaq
+        ? verification.matchedFaq.answer
+        : qMatches[0]?.answer || ""
+      : "";
+    results.push({
+      question: q,
+      supported: Boolean(verification.supported && answer),
+      status: verification.status,
+      answer: String(answer || "").trim(),
+    });
+  }
+
+  const supported = results.filter((r) => r.supported);
+  const unsupported = results.filter((r) => !r.supported);
+
+  if (supported.length === results.length) {
+    // Case A: All supported -> combine verified answers into one coherent paragraph
+    return {
+      mode: "ALL_SUPPORTED",
+      combinedReply: supported.map((r) => r.answer).join(" "),
+      draftNote: null,
+      results,
+    };
+  }
+
+  if (supported.length > 0) {
+    // Case B: Mixed -> hold for Human Review, draft contains ONLY verified answers + list of unanswered
+    const verifiedBlock = supported.map((r) => `- ${r.answer}`).join("\n");
+    const unansweredBlock = unsupported.map((r) => `- ${r.question}`).join("\n");
+    return {
+      mode: "MIXED",
+      combinedReply: "",
+      draftNote: `Verified answers:\n${verifiedBlock}\n\nUnanswered (needs review):\n${unansweredBlock}`,
+      results,
+    };
+  }
+
+  // Case C: None supported -> Human Review, no fabricated draft
+  return {
+    mode: "NONE_SUPPORTED",
+    combinedReply: "",
+    draftNote: null,
+    results,
+  };
+}
+
 function isStandaloneGreetingOrAck(messageText) {
   const cleaned = String(messageText || "")
     .trim()
@@ -1151,7 +1239,26 @@ async function recordIncomingAndClassify({
   }
 
   // Source-grounded validation: never trust Gemini's ANSWER_FAQ without verified source support
-  if (categories.includes("ANSWER_FAQ")) {
+  const subQuestions = !isStop && !isStandaloneGreet ? extractSubQuestions(cleanBody) : [];
+  let multiQuestionResult = null;
+  if (subQuestions.length > 1 && (categories.includes("ANSWER_FAQ") || categories.includes("HUMAN_REVIEW"))) {
+    multiQuestionResult = await processMultiQuestionMessage({
+      subQuestions,
+      faqEntries,
+      eventRow,
+      skipGemini,
+      geminiOptions,
+    });
+    if (multiQuestionResult.mode === "ALL_SUPPORTED") {
+      categories = categories.filter((c) => !["HUMAN_REVIEW", "UNDECIDED", "EXTRA_INFO_NEEDED"].includes(c));
+      if (!categories.includes("ANSWER_FAQ")) categories.push("ANSWER_FAQ");
+      classification.auto_reply = multiQuestionResult.combinedReply;
+    } else {
+      categories = categories.filter((c) => c !== "ANSWER_FAQ");
+      classification.auto_reply = "";
+      if (!categories.includes("HUMAN_REVIEW")) categories.push("HUMAN_REVIEW");
+    }
+  } else if (categories.includes("ANSWER_FAQ")) {
     const verification = await verifyAnswerGrounding({
       question: cleanBody,
       faqMatches,
@@ -1242,7 +1349,9 @@ async function recordIncomingAndClassify({
         eventAutoReply: eventRow.auto_reply_enabled && !eventRow.test_mode,
       });
 
-  const draftNote = isWrongOrAmbiguousEvent
+  const draftNote = multiQuestionResult?.draftNote
+    ? multiQuestionResult.draftNote
+    : isWrongOrAmbiguousEvent
     ? rulebookEventCheck.reason
     : missingRulebookFallback
     ? "Contact requested rulebook, but no rulebook PDF is uploaded for this event"
@@ -2054,6 +2163,8 @@ module.exports = {
   buildRulebookCaption,
   isUncertainOrPlaceholderReply,
   isStandaloneGreetingOrAck,
+  extractSubQuestions,
+  processMultiQuestionMessage,
   verifyAnswerGrounding,
   loadEventPromptConfig,
   extractGroundedFaqEntries,

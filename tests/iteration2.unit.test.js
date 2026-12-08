@@ -10,6 +10,8 @@ const {
   buildSureTabTitle,
   isUncertainOrPlaceholderReply,
   isStandaloneGreetingOrAck,
+  extractSubQuestions,
+  processMultiQuestionMessage,
   verifyAnswerGrounding,
   buildAutoReplyText,
   CONTACT_CATEGORY_VALUES,
@@ -268,4 +270,62 @@ test("verifyAnswerGrounding supports FAQ paraphrases via allFaqEntries and fails
     },
   });
   assert.equal(timeoutRes.supported, false);
+});
+
+test("extractSubQuestions splits multi-question paragraphs and strips rulebook clauses", () => {
+  const qs = extractSubQuestions("When is the event? What is the registration fee? Please send the rulebook. Is accommodation available?");
+  assert.deepEqual(qs, [
+    "When is the event",
+    "What is the registration fee",
+    "Is accommodation available",
+  ]);
+
+  const noQMark = extractSubQuestions("When is the event and what is the registration fee");
+  assert.deepEqual(noQMark, ["When is the event", "what is the registration fee"]);
+
+  const single = extractSubQuestions("When is the event?");
+  assert.equal(single.length, 1);
+});
+
+test("processMultiQuestionMessage handles ALL_SUPPORTED, MIXED, and NONE_SUPPORTED", async () => {
+  const faqEntries = [
+    { question: "When is the event?", answer: "The event is on 15 January.", topic: "date" },
+    { question: "What is the registration fee?", answer: "Registration is free.", topic: "fee" },
+  ];
+  const eventRow = { rulebook_content: "" };
+
+  // All supported
+  const allRes = await processMultiQuestionMessage({
+    subQuestions: ["When is the event", "What is the registration fee"],
+    faqEntries,
+    eventRow,
+    skipGemini: true,
+    geminiOptions: {},
+  });
+  assert.equal(allRes.mode, "ALL_SUPPORTED");
+  assert.equal(allRes.combinedReply, "The event is on 15 January. Registration is free.");
+
+  // Mixed supported + unsupported -> holds for Human Review with verified draft + unanswered list
+  const mixedRes = await processMultiQuestionMessage({
+    subQuestions: ["When is the event", "Is accommodation available"],
+    faqEntries,
+    eventRow,
+    skipGemini: true,
+    geminiOptions: {},
+  });
+  assert.equal(mixedRes.mode, "MIXED");
+  assert.equal(mixedRes.combinedReply, "");
+  assert.match(mixedRes.draftNote, /The event is on 15 January\./);
+  assert.match(mixedRes.draftNote, /Is accommodation available/);
+
+  // None supported
+  const noneRes = await processMultiQuestionMessage({
+    subQuestions: ["Is accommodation available", "Are meals provided"],
+    faqEntries,
+    eventRow,
+    skipGemini: true,
+    geminiOptions: {},
+  });
+  assert.equal(noneRes.mode, "NONE_SUPPORTED");
+  assert.equal(noneRes.combinedReply, "");
 });
