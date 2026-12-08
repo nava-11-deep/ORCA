@@ -590,7 +590,7 @@ async function verifyAnswerGrounding({
 }) {
   const q = String(question || "").trim();
   const hasFaq = faqMatches.length > 0 && faqMatches[0].score >= 0.42;
-  const candidateFaqs = hasFaq ? faqMatches.slice(0, 3) : (allFaqEntries || []).slice(0, 15);
+  const candidateFaqs = hasFaq ? faqMatches.slice(0, 3) : (allFaqEntries || []);
   const rb = String(rulebookContent || "").trim();
 
   if (!q || (candidateFaqs.length === 0 && !rb)) {
