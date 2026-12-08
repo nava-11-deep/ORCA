@@ -393,4 +393,23 @@ describe("Phase 3: local WhatsApp worker pairing and inbound processing", () => 
     assert.equal(res.processed, 3);
     assert.equal(res.queued, 3);
   });
+
+  test("recordIncomingAndClassify resolves standalone greetings/acks without Human Review and queues auto-reply", async () => {
+    await db.query("UPDATE orca.events SET test_mode = false, auto_reply_enabled = true WHERE id = $1", [fixture.event.id]);
+    const { recordIncomingAndClassify } = require("../src/services/aiWhatsappBot");
+
+    for (const [idx, msg] of ["Hi", "Thank you", "Okay"].entries()) {
+      const res = await recordIncomingAndClassify({
+        eventId: fixture.event.id,
+        contactId: testContact.id,
+        body: msg,
+        externalMessageId: `greet-e2e-${idx}`,
+        dbPool: db,
+        geminiOptions: { skipGemini: true },
+      });
+      assert.deepEqual(res.categories, ["GREETINGS"]);
+      assert.equal(res.reviewStatus, "resolved");
+      assert.ok(res.autoReplyText && res.autoReplyText.length > 0);
+    }
+  });
 });

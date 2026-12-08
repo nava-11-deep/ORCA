@@ -1206,7 +1206,7 @@ async function recordIncomingAndClassify({
       categories.some((c) =>
         ["HUMAN_REVIEW", "API_FAILURE", "UNDECIDED", "EXTRA_INFO_NEEDED"].includes(c)
       ) ||
-      orcaIntent === "undecided");
+      (!isStandaloneGreet && orcaIntent === "undecided"));
   const reviewStatus = needsHumanReview ? "pending" : "resolved";
   const confInt = deriveConfidenceInt(classification.confidence);
 
