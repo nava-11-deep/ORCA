@@ -1826,6 +1826,168 @@ async function syncWithGoogleSheet({ eventId, volunteerName = "Volunteer", dbPoo
   });
 }
 
+const activeBacklogRuns = new Set();
+
+/**
+ * Processes eligible WhatsApp inbound messages that arrived while auto_reply_enabled was false
+ * and queues grounded replies/rulebook PDFs into orca.reply_answers idempotently.
+ */
+async function processOfflineBacklogForEvent({
+  eventId,
+  dbPool = defaultDb,
+  geminiOptions = {},
+  batchLimit = 50,
+} = {}) {
+  if (!eventId || activeBacklogRuns.has(eventId)) {
+    return { processed: 0, queued: 0, skipped: true };
+  }
+  activeBacklogRuns.add(eventId);
+
+  const dedicatedClient = typeof dbPool.connect === "function" ? await dbPool.connect() : null;
+  const queryRunner = dedicatedClient || dbPool;
+  let lockAcquired = false;
+
+  try {
+    if (dedicatedClient) {
+      const lockRes = await queryRunner.query(
+        "SELECT pg_try_advisory_lock(hashtext($1::text)) AS locked",
+        [eventId]
+      );
+      lockAcquired = Boolean(lockRes.rows[0]?.locked);
+      if (!lockAcquired) {
+        return { processed: 0, queued: 0, skipped: true, reason: "advisory_lock_held" };
+      }
+    }
+
+    const evRes = await queryRunner.query(
+      `SELECT id, name, auto_reply_enabled, test_mode, rulebook_content, rulebook_pdf_url, rulebook_pdf_filename
+       FROM orca.events
+       WHERE id = $1`,
+      [eventId]
+    );
+    if (evRes.rows.length === 0) return { processed: 0, queued: 0 };
+    const eventRow = evRes.rows[0];
+    if (!eventRow.auto_reply_enabled || eventRow.test_mode) {
+      return { processed: 0, queued: 0 };
+    }
+
+    const faqRes = await queryRunner.query(
+      `SELECT id, question, answer, topic FROM orca.faqs WHERE event_id = $1 AND status = 'approved'`,
+      [eventId]
+    );
+    const faqEntries = extractGroundedFaqEntries(faqRes.rows, eventRow.rulebook_content || "");
+    const allEventsRes = await queryRunner.query(`SELECT id, name FROM orca.events`);
+
+    let processed = 0;
+    let queued = 0;
+    const seenReplyIds = [];
+    const skipGemini = Boolean(geminiOptions.skipGemini) || (!geminiOptions.apiKey && !config.gemini.apiKey);
+
+    while (true) {
+      const pendingRes = await queryRunner.query(
+        `SELECT ir.id AS reply_id, ir.body, ir.received_at,
+                c.id AS contact_id, c.is_opted_out, c.is_excluded, c.intent,
+                rc.category, rc.confidence, rc.draft_reply, rc.review_status
+         FROM orca.inbound_replies ir
+         JOIN orca.contacts c ON c.id = ir.contact_id
+         JOIN orca.reply_classifications rc ON rc.reply_id = ir.id
+         WHERE ir.event_id = $1
+           AND ir.channel = 'whatsapp'
+           AND c.is_opted_out = FALSE
+           AND c.is_excluded = FALSE
+           AND c.personal_data_deleted_at IS NULL
+           AND COALESCE(c.intent::text, '') <> 'opted_out'
+           AND rc.review_status <> 'pending'
+           AND NOT EXISTS (SELECT 1 FROM orca.reply_answers ra WHERE ra.reply_id = ir.id)
+           AND NOT (ir.id = ANY($3::uuid[]))
+         ORDER BY ir.received_at ASC
+         LIMIT $2`,
+        [eventId, batchLimit, seenReplyIds]
+      );
+
+      if (pendingRes.rows.length === 0) break;
+
+      for (const row of pendingRes.rows) {
+        seenReplyIds.push(row.reply_id);
+        processed += 1;
+        let categories = Array.isArray(row.category) ? [...row.category] : (row.category ? [row.category] : []);
+        if (categories.includes("HUMAN_REVIEW") || categories.includes("API_FAILURE")) {
+          continue;
+        }
+
+        const cleanBody = String(row.body || "").trim();
+        const faqMatches = findBestFaqMatches(cleanBody, faqEntries);
+        const hasRulebookRequest = categories.includes("REQUEST_RULEBOOK") || isRulebookRequest(cleanBody);
+
+        let isWrongOrAmbiguousEvent = false;
+        if (hasRulebookRequest) {
+          const evCheck = detectRequestedRulebookEvent(cleanBody, eventRow, allEventsRes.rows);
+          isWrongOrAmbiguousEvent = evCheck.status === "other_event" || evCheck.status === "ambiguous";
+          if (isWrongOrAmbiguousEvent) continue;
+        }
+
+        let draftReply = String(row.draft_reply || "").trim();
+        if (categories.includes("ANSWER_FAQ")) {
+          const verification = await verifyAnswerGrounding({
+            question: cleanBody,
+            faqMatches,
+            rulebookContent: eventRow.rulebook_content || "",
+            options: skipGemini ? {} : geminiOptions,
+          });
+          if (!verification.supported) {
+            categories = categories.filter((c) => c !== "ANSWER_FAQ");
+            draftReply = "";
+          } else if (faqMatches.length > 0 && faqMatches[0].score >= 0.42 && !draftReply) {
+            draftReply = buildGroundedFaqReply(faqMatches);
+          }
+        }
+
+        const shouldSendRulebookPdf = hasRulebookRequest && Boolean(eventRow.rulebook_pdf_url);
+        const autoReplyText = shouldSendRulebookPdf
+          ? buildRulebookCaption(draftReply, eventRow.name)
+          : buildAutoReplyText({
+              categories,
+              classification: { auto_reply: draftReply },
+              incomingText: cleanBody,
+              eventAutoReply: true,
+            });
+
+        if (!autoReplyText && !shouldSendRulebookPdf) {
+          continue;
+        }
+
+        const insRes = await queryRunner.query(
+          `INSERT INTO orca.reply_answers (reply_id, body, status, media_type, media_url, mime_type, file_name)
+           SELECT $1, $2, 'queued', $3, $4, $5, $6
+           WHERE NOT EXISTS (SELECT 1 FROM orca.reply_answers WHERE reply_id = $1)
+           RETURNING id`,
+          [
+            row.reply_id,
+            autoReplyText,
+            shouldSendRulebookPdf ? "document" : null,
+            shouldSendRulebookPdf ? eventRow.rulebook_pdf_url : null,
+            shouldSendRulebookPdf ? "application/pdf" : null,
+            shouldSendRulebookPdf ? (eventRow.rulebook_pdf_filename || "Rulebook.pdf") : null,
+          ]
+        );
+        if (insRes.rows.length > 0) queued += 1;
+      }
+    }
+
+    return { processed, queued };
+  } finally {
+    if (dedicatedClient) {
+      if (lockAcquired) {
+        await dedicatedClient
+          .query("SELECT pg_advisory_unlock(hashtext($1::text))", [eventId])
+          .catch(() => {});
+      }
+      dedicatedClient.release();
+    }
+    activeBacklogRuns.delete(eventId);
+  }
+}
+
 module.exports = {
   MODEL_CATEGORIES,
   MESSAGE_CATEGORIES,
@@ -1862,4 +2024,5 @@ module.exports = {
   syncAllToGoogleSheets,
   buildSureTabTitle,
   syncSureTabForEvent,
+  processOfflineBacklogForEvent,
 };

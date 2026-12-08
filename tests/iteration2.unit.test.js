@@ -191,3 +191,11 @@ test("verifyAnswerGrounding handles supported, partial, contradicted, unsupporte
   });
   assert.equal(res.supported, false);
 });
+
+test("WhatsApp reply queue enforces 10-30s random delay from received_at without restarting on retry", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const src = fs.readFileSync(path.join(__dirname, "../src/routes/whatsapp.js"), "utf8");
+  assert.match(src, /10000 \+ \(abs\(hashtext\(ra\.id::text\)\) % 20001\)/);
+  assert.match(src, /ir\.received_at \+ \(\(10000 \+ \(abs\(hashtext\(ra\.id::text\)\) % 20001\)\) \* interval '1 millisecond'\) <= now\(\)/);
+});

@@ -293,6 +293,12 @@ async function workerQueueHandler(req, res, next) {
         }));
       }
 
+      const enforceReplyDelay =
+        process.env.NODE_ENV !== "test" || process.env.ORCA_ENABLE_TEST_REPLY_DELAY === "true";
+      const replyDelayClause = enforceReplyDelay
+        ? `AND ir.received_at + ((10000 + (abs(hashtext(ra.id::text)) % 20001)) * interval '1 millisecond') <= now()`
+        : "";
+
       const claimedReplies = await client.query(
         `WITH picked AS (
            SELECT ra.id
@@ -305,6 +311,7 @@ async function workerQueueHandler(req, res, next) {
              AND c.enabled IS TRUE AND c.log_outgoing IS TRUE
              AND c.personal_data_deleted_at IS NULL
              AND (ra.worker_claimed_at IS NULL OR ra.worker_claimed_at < now() - interval '2 minutes')
+             ${replyDelayClause}
            ORDER BY ir.received_at
            LIMIT 5
            FOR UPDATE OF ra SKIP LOCKED

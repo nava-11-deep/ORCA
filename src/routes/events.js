@@ -9,7 +9,7 @@ const { z } = require("zod");
 const router = express.Router();
 
 const db = require("../db");
-const { syncSureTabForEvent } = require("../services/aiWhatsappBot");
+const { syncSureTabForEvent, processOfflineBacklogForEvent } = require("../services/aiWhatsappBot");
 const { AppError } = require("../middleware/errors");
 const { validate } = require("../middleware/validate");
 const { requireAuth, isAdminRole } = require("../middleware/auth");
@@ -315,27 +315,34 @@ router.patch("/events/:id", requireAuth, validate({ body: updateEventSchema }), 
         [eventId, req.user.id, req.user.name, `Updated settings for “${newName}”`]
       );
 
-      return upRes.rows[0];
+      return { row: upRes.rows[0], prevAutoReply: cur.auto_reply_enabled };
     });
 
+    if (!updated.prevAutoReply && updated.row.auto_reply_enabled && !updated.row.test_mode) {
+      processOfflineBacklogForEvent({ eventId: updated.row.id, dbPool: db }).catch((err) => {
+        console.error("[ORCA] Offline backlog processing failed:", err.message);
+      });
+    }
+
+    const ev = updated.row;
     return res.status(200).json({
       event: {
-        id: updated.id,
-        name: updated.name,
-        eventDate: updated.event_date,
-        event_date: updated.event_date,
-        registrationLink: updated.registration_link,
-        registration_link: updated.registration_link,
-        testMode: updated.test_mode,
-        test_mode: updated.test_mode,
-        quietHoursStart: updated.quiet_hours_start,
-        quiet_hours_start: updated.quiet_hours_start,
-        quietHoursEnd: updated.quiet_hours_end,
-        quiet_hours_end: updated.quiet_hours_end,
-        autoReplyEnabled: updated.auto_reply_enabled,
-        auto_reply_enabled: updated.auto_reply_enabled,
-        isClosed: updated.closed_at !== null,
-        status: updated.closed_at !== null ? "Archived" : "Active",
+        id: ev.id,
+        name: ev.name,
+        eventDate: ev.event_date,
+        event_date: ev.event_date,
+        registrationLink: ev.registration_link,
+        registration_link: ev.registration_link,
+        testMode: ev.test_mode,
+        test_mode: ev.test_mode,
+        quietHoursStart: ev.quiet_hours_start,
+        quiet_hours_start: ev.quiet_hours_start,
+        quietHoursEnd: ev.quiet_hours_end,
+        quiet_hours_end: ev.quiet_hours_end,
+        autoReplyEnabled: ev.auto_reply_enabled,
+        auto_reply_enabled: ev.auto_reply_enabled,
+        isClosed: ev.closed_at !== null,
+        status: ev.closed_at !== null ? "Archived" : "Active",
       },
     });
   } catch (err) {

@@ -271,4 +271,126 @@ describe("Phase 3: local WhatsApp worker pairing and inbound processing", () => 
 
     assert.equal(countResult.rows[0].count, 1);
   });
+
+  test("workerQueueHandler enforces 10-30s random delay from received_at and preserves delay on retry", async () => {
+    await db.query("UPDATE orca.events SET test_mode = false WHERE id = $1", [fixture.event.id]);
+    const { token } = await pairWorker(fixture.coordinatorCookie, fixture.event.id);
+
+    const inboundRes = await db.query(
+      `INSERT INTO orca.inbound_replies (event_id, contact_id, channel, body, received_at)
+       VALUES ($1, $2, 'whatsapp', 'When is the event?', now())
+       RETURNING id`,
+      [fixture.event.id, testContact.id]
+    );
+    const replyId = inboundRes.rows[0].id;
+
+    const ansRes = await db.query(
+      `INSERT INTO orca.reply_answers (reply_id, body, status)
+       VALUES ($1, 'The event is on Friday.', 'queued')
+       RETURNING id, (10000 + (abs(hashtext(id::text)) % 20001)) AS delay_ms`,
+      [replyId]
+    );
+    const answerId = ansRes.rows[0].id;
+    const delayMs = Number(ansRes.rows[0].delay_ms);
+    assert.ok(delayMs >= 10000 && delayMs <= 30000, `Expected delay_ms in [10000, 30000], got ${delayMs}`);
+
+    const otherRes = await db.query(
+      `SELECT (10000 + (abs(hashtext($1::text)) % 20001)) AS retry_delay`,
+      [answerId]
+    );
+    assert.equal(Number(otherRes.rows[0].retry_delay), delayMs);
+
+    process.env.ORCA_ENABLE_TEST_REPLY_DELAY = "true";
+    try {
+      const earlyQueue = await request(app)
+        .get("/api/worker/queue")
+        .set("Authorization", `Bearer ${token}`)
+        .expect(200);
+      assert.equal(earlyQueue.body.replies.length, 0);
+
+      await db.query("UPDATE orca.inbound_replies SET received_at = now() - interval '31 seconds' WHERE id = $1", [replyId]);
+      const readyQueue = await request(app)
+        .get("/api/worker/queue")
+        .set("Authorization", `Bearer ${token}`)
+        .expect(200);
+      assert.equal(readyQueue.body.replies.length, 1);
+      assert.equal(readyQueue.body.replies[0].answerId, answerId);
+    } finally {
+      delete process.env.ORCA_ENABLE_TEST_REPLY_DELAY;
+    }
+  });
+
+  test("inbound message received while auto_reply_enabled=false is persisted and processed when switched ON without duplicates", async () => {
+    await db.query("UPDATE orca.events SET test_mode = false, auto_reply_enabled = false WHERE id = $1", [fixture.event.id]);
+    await db.query(
+      `INSERT INTO orca.faqs (event_id, question, answer, topic, status, approved_by, approved_at)
+       VALUES ($1, 'When is the event?', 'The event is on Friday.', 'schedule', 'approved', $2, now())`,
+      [fixture.event.id, fixture.coordinator.id]
+    );
+    const { recordIncomingAndClassify, processOfflineBacklogForEvent } = require("../src/services/aiWhatsappBot");
+    await recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: testContact.id,
+      body: "When is the event?",
+      externalMessageId: "offline-bot-msg-001",
+      dbPool: db,
+      geminiOptions: { skipGemini: true },
+    });
+
+    const irRes = await db.query(
+      "SELECT id FROM orca.inbound_replies WHERE event_id = $1 AND external_message_id = $2",
+      [fixture.event.id, "offline-bot-msg-001"]
+    );
+    assert.equal(irRes.rows.length, 1);
+
+    // While OFF, no reply is queued
+    let raRes = await db.query("SELECT id FROM orca.reply_answers WHERE reply_id = $1", [irRes.rows[0].id]);
+    assert.equal(raRes.rows.length, 0);
+
+    // Switch ON and run backlog processor
+    await db.query("UPDATE orca.events SET auto_reply_enabled = true WHERE id = $1", [fixture.event.id]);
+    const r1 = await processOfflineBacklogForEvent({ eventId: fixture.event.id, dbPool: db, geminiOptions: { skipGemini: true } });
+    assert.equal(r1.queued, 1);
+
+    raRes = await db.query("SELECT id, body, status FROM orca.reply_answers WHERE reply_id = $1", [irRes.rows[0].id]);
+    assert.equal(raRes.rows.length, 1);
+    assert.equal(raRes.rows[0].status, "queued");
+    assert.equal(raRes.rows[0].body, "The event is on Friday.");
+
+    // Second run does not duplicate
+    const r2 = await processOfflineBacklogForEvent({ eventId: fixture.event.id, dbPool: db, geminiOptions: { skipGemini: true } });
+    assert.equal(r2.queued, 0);
+  });
+
+  test("processOfflineBacklogForEvent processes >50 messages in batches and respects test_mode", async () => {
+    await db.query("UPDATE orca.events SET test_mode = true, auto_reply_enabled = true WHERE id = $1", [fixture.event.id]);
+    await db.query(
+      `INSERT INTO orca.faqs (event_id, question, answer, topic, status, approved_by, approved_at)
+       VALUES ($1, 'When is the event?', 'The event is on Friday.', 'schedule', 'approved', $2, now())`,
+      [fixture.event.id, fixture.coordinator.id]
+    );
+    const { recordIncomingAndClassify, processOfflineBacklogForEvent } = require("../src/services/aiWhatsappBot");
+
+    // 3 messages with batchLimit=2 exercises multi-batch loop
+    for (let i = 1; i <= 3; i += 1) {
+      await recordIncomingAndClassify({
+        eventId: fixture.event.id,
+        contactId: testContact.id,
+        body: "When is the event?",
+        externalMessageId: `batch-msg-${i}`,
+        dbPool: db,
+        geminiOptions: { skipGemini: true },
+      });
+    }
+
+    // Blocked while test_mode = true
+    const blocked = await processOfflineBacklogForEvent({ eventId: fixture.event.id, dbPool: db, geminiOptions: { skipGemini: true }, batchLimit: 2 });
+    assert.equal(blocked.queued, 0);
+
+    // Enabled when test_mode = false -> processes all 3 across 2 batches
+    await db.query("UPDATE orca.events SET test_mode = false WHERE id = $1", [fixture.event.id]);
+    const res = await processOfflineBacklogForEvent({ eventId: fixture.event.id, dbPool: db, geminiOptions: { skipGemini: true }, batchLimit: 2 });
+    assert.equal(res.processed, 3);
+    assert.equal(res.queued, 3);
+  });
 });
