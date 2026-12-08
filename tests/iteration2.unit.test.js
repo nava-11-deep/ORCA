@@ -8,6 +8,9 @@ const {
   buildRulebookCaption,
   mapCategoriesToContactCategory,
   buildSureTabTitle,
+  isUncertainOrPlaceholderReply,
+  verifyAnswerGrounding,
+  buildAutoReplyText,
   CONTACT_CATEGORY_VALUES,
 } = require("../src/services/aiWhatsappBot");
 
@@ -74,4 +77,117 @@ test("PATCH /api/contacts/:id/category SQL preserves SURELY_ACCEPTED for PENDING
   // Verify trigger in Migration 12 preserves SURELY_ACCEPTED regardless of response_status
   const mig = fs.readFileSync(path.join(__dirname, "../12_surely_accepted_category.sql"), "utf8");
   assert.match(mig, /IF NEW\.contact_category = 'SURELY_ACCEPTED' THEN\s*RETURN NEW;\s*END IF;/);
+});
+
+test("Unknown/placeholder replies are detected and suppressed from auto-reply", () => {
+  const placeholders = [
+    "To be added. Confirm with organiser.",
+    "As of now, we don't know.",
+    "Please confirm with the organizer.",
+    "This information will be updated later.",
+    "The details are not available yet.",
+  ];
+  for (const msg of placeholders) {
+    assert.equal(isUncertainOrPlaceholderReply(msg), true, `Expected placeholder to be detected: ${msg}`);
+    const out = buildAutoReplyText({
+      categories: ["ANSWER_FAQ"],
+      classification: { auto_reply: msg },
+      incomingText: "What is the prize pool?",
+      eventAutoReply: true,
+    });
+    assert.equal(out, "");
+  }
+
+  assert.equal(isUncertainOrPlaceholderReply("Registration closes on Friday at 5 PM."), false);
+  const validOut = buildAutoReplyText({
+    categories: ["ANSWER_FAQ"],
+    classification: { auto_reply: "Registration closes on Friday at 5 PM." },
+    incomingText: "When does registration close?",
+    eventAutoReply: true,
+  });
+  assert.equal(validOut, "Registration closes on Friday at 5 PM.");
+});
+
+test("Source-grounded FAQ validation rejects fabricated Gemini answers without matching FAQ", () => {
+  const { findBestFaqMatches, buildGroundedFaqReply } = require("../src/services/aiWhatsappBot");
+  const faqs = [
+    { question: "What is the registration fee?", answer: "Registration is free.", topic: "registration" },
+  ];
+  // Unrelated question ("Will accommodation be provided?") has no strong FAQ match
+  const matches = findBestFaqMatches("Will accommodation be provided for participants?", faqs);
+  assert.equal(matches.length > 0 && matches[0].score >= 0.42, false);
+
+  // Supported question has a strong FAQ match and grounded reply
+  const validMatches = findBestFaqMatches("What is the registration fee?", faqs);
+  assert.ok(validMatches.length > 0 && validMatches[0].score >= 0.42);
+  assert.equal(buildGroundedFaqReply(validMatches), "Registration is free.");
+
+  // HUMAN_REVIEW suppresses auto-reply so WhatsApp worker never sends it
+  const suppressed = buildAutoReplyText({
+    categories: ["HUMAN_REVIEW"],
+    classification: { auto_reply: "Yes, accommodation will be provided." },
+    incomingText: "Will accommodation be provided for participants?",
+    eventAutoReply: true,
+  });
+  assert.equal(suppressed, "");
+});
+
+test("verifyAnswerGrounding handles supported, partial, contradicted, unsupported, and API failure", async () => {
+  const mockVerifyFetch = (statusLabel) => async () => ({
+    ok: true,
+    json: async () => ({
+      candidates: [{ content: { parts: [{ text: JSON.stringify({ status: statusLabel }) }] } }],
+    }),
+  });
+
+  // 1. Exact supported FAQ answer
+  let res = await verifyAnswerGrounding({
+    question: "When does registration close?",
+    faqMatches: [{ question: "When does registration close?", answer: "15 January.", score: 0.9 }],
+    options: { apiKey: "k", fetchFn: mockVerifyFetch("SUPPORTED") },
+  });
+  assert.equal(res.supported, true);
+
+  // 2. FAQ keyword overlap without an answer (UNSUPPORTED)
+  res = await verifyAnswerGrounding({
+    question: "Will accommodation be provided?",
+    faqMatches: [],
+    rulebookContent: "",
+    options: { apiKey: "k", fetchFn: mockVerifyFetch("UNSUPPORTED") },
+  });
+  assert.equal(res.supported, false);
+
+  // 3. Partially answered FAQ question (PARTIALLY_SUPPORTED)
+  res = await verifyAnswerGrounding({
+    question: "When does registration close?",
+    faqMatches: [{ question: "Is registration open?", answer: "Registration is open.", score: 0.55 }],
+    options: { apiKey: "k", fetchFn: mockVerifyFetch("PARTIALLY_SUPPORTED") },
+  });
+  assert.equal(res.supported, false);
+
+  // 4. Contradictory rulebook information (CONTRADICTED)
+  res = await verifyAnswerGrounding({
+    question: "Will accommodation be provided?",
+    faqMatches: [],
+    rulebookContent: "Participants must arrange their own accommodation.",
+    options: { apiKey: "k", fetchFn: mockVerifyFetch("CONTRADICTED") },
+  });
+  assert.equal(res.supported, false);
+
+  // 5. Explicitly supported rulebook question
+  res = await verifyAnswerGrounding({
+    question: "Where is check-in?",
+    faqMatches: [],
+    rulebookContent: "Check-in opens at OAT Gate 2.",
+    options: { apiKey: "k", fetchFn: mockVerifyFetch("SUPPORTED") },
+  });
+  assert.equal(res.supported, true);
+
+  // 6. Verification API failure -> fail closed
+  res = await verifyAnswerGrounding({
+    question: "When does registration close?",
+    faqMatches: [{ question: "When does registration close?", answer: "15 January.", score: 0.9 }],
+    options: { apiKey: "k", fetchFn: async () => ({ ok: false, status: 503 }) },
+  });
+  assert.equal(res.supported, false);
 });

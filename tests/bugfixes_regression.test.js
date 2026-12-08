@@ -325,6 +325,24 @@ describe("Regression Suite: Status Transitions, Activity Log, Human Review & Rul
     let capturedSystemPrompt = "";
     const capturingFetch = async (_url, opts) => {
       const parsedBody = JSON.parse(opts.body);
+      const userText = parsedBody?.contents?.[0]?.parts?.[0]?.text || "";
+      if (userText.includes("strict factual verification gate")) {
+        assert.ok(userText.includes("What gate and time does check-in open?"));
+        assert.ok(userText.includes(customRuleText));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: JSON.stringify({ status: "SUPPORTED" }) }],
+                },
+              },
+            ],
+          }),
+        };
+      }
       capturedSystemPrompt = parsedBody.systemInstruction.parts[0].text;
       return {
         ok: true,
