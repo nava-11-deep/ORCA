@@ -1198,15 +1198,21 @@ async function recordIncomingAndClassify({
       ? "INTERESTED"
       : "PENDING";
   const prevResponseStatus = contact.response_status || "NOT_CONTACTED";
+  const hasReviewCategory = categories.some((c) =>
+    ["HUMAN_REVIEW", "API_FAILURE", "UNDECIDED", "EXTRA_INFO_NEEDED"].includes(c)
+  );
+  const isVerifiedFaqOrValidRulebook =
+    !hasReviewCategory &&
+    (categories.includes("ANSWER_FAQ") ||
+      (hasRulebookRequest && !missingRulebookFallback && !isWrongOrAmbiguousEvent && !unansweredCombinedQuestion));
+
   const needsHumanReview =
     !isStop &&
     (missingRulebookFallback ||
       isWrongOrAmbiguousEvent ||
       unansweredCombinedQuestion ||
-      categories.some((c) =>
-        ["HUMAN_REVIEW", "API_FAILURE", "UNDECIDED", "EXTRA_INFO_NEEDED"].includes(c)
-      ) ||
-      (!isStandaloneGreet && orcaIntent === "undecided"));
+      hasReviewCategory ||
+      (!isStandaloneGreet && !isVerifiedFaqOrValidRulebook && orcaIntent === "undecided"));
   const reviewStatus = needsHumanReview ? "pending" : "resolved";
   const confInt = deriveConfidenceInt(classification.confidence);
 

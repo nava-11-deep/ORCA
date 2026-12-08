@@ -412,4 +412,66 @@ describe("Phase 3: local WhatsApp worker pairing and inbound processing", () => 
       assert.ok(res.autoReplyText && res.autoReplyText.length > 0);
     }
   });
+
+  test("contact with intent=undecided resolves verified FAQ and valid rulebook without Human Review", async () => {
+    await db.query("UPDATE orca.events SET test_mode = false, auto_reply_enabled = true WHERE id = $1", [fixture.event.id]);
+    await db.query("UPDATE orca.contacts SET intent = 'undecided' WHERE id = $1", [testContact.id]);
+    await db.query(
+      `INSERT INTO orca.faqs (event_id, question, answer, topic, status, approved_by, approved_at)
+       VALUES ($1, 'When is the registration deadline?', '15 January.', 'deadline', 'approved', $2, now())`,
+      [fixture.event.id, fixture.coordinator.id]
+    );
+    const { recordIncomingAndClassify } = require("../src/services/aiWhatsappBot");
+
+    // 1. Undecided contact + verified FAQ -> resolved, auto-reply sent
+    const faqRes = await recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: testContact.id,
+      body: "When is the registration deadline?",
+      externalMessageId: "undecided-faq-1",
+      dbPool: db,
+      geminiOptions: { skipGemini: true },
+    });
+    assert.equal(faqRes.reviewStatus, "resolved");
+    assert.equal(faqRes.autoReplyText, "15 January.");
+
+    // 2. Undecided contact + unsupported question -> Human Review
+    const unsupRes = await recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: testContact.id,
+      body: "Will accommodation be provided?",
+      externalMessageId: "undecided-unsup-1",
+      dbPool: db,
+      geminiOptions: { skipGemini: true },
+    });
+    assert.equal(unsupRes.reviewStatus, "pending");
+    assert.equal(unsupRes.autoReplyText, "");
+
+    // 3. Undecided contact + missing rulebook PDF -> Human Review
+    const missingRbRes = await recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: testContact.id,
+      body: "Send me the rulebook",
+      externalMessageId: "undecided-rb-missing-1",
+      dbPool: db,
+      geminiOptions: { skipGemini: true },
+    });
+    assert.equal(missingRbRes.reviewStatus, "pending");
+
+    // 4. Undecided contact + valid rulebook PDF -> resolved, rulebook sent
+    await db.query(
+      "UPDATE orca.events SET rulebook_pdf_url = 'https://example.com/rules.pdf', rulebook_pdf_filename = 'Rules.pdf' WHERE id = $1",
+      [fixture.event.id]
+    );
+    const validRbRes = await recordIncomingAndClassify({
+      eventId: fixture.event.id,
+      contactId: testContact.id,
+      body: "Send me the rulebook",
+      externalMessageId: "undecided-rb-valid-1",
+      dbPool: db,
+      geminiOptions: { skipGemini: true },
+    });
+    assert.equal(validRbRes.reviewStatus, "resolved");
+    assert.ok(validRbRes.autoReplyAttachment);
+  });
 });
