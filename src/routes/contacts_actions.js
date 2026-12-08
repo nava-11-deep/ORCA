@@ -1034,4 +1034,70 @@ router.patch(
   }
 );
 
+/**
+ * POST /api/contacts/bulk-delete
+ * Deletes selected contacts from the database (event-scoped, respecting owner/admin permissions).
+ */
+router.post(
+  "/contacts/bulk-delete",
+  requireAuth,
+  requireEvent,
+  validate({
+    body: z.object({
+      contactIds: z.array(z.string().uuid("Invalid contact ID")).min(1, "Select at least one contact"),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      const { contactIds } = req.body;
+      const isCoord = req.event.isAdmin;
+
+      const result = await db.withTransaction(async (client) => {
+        const delRes = isCoord
+          ? await client.query(
+              `DELETE FROM orca.contacts
+               WHERE id = ANY($1::uuid[]) AND event_id = $2
+               RETURNING id, contact_category`,
+              [contactIds, req.event.id]
+            )
+          : await client.query(
+              `DELETE FROM orca.contacts
+               WHERE id = ANY($1::uuid[]) AND event_id = $2 AND owner_id = $3
+               RETURNING id, contact_category`,
+              [contactIds, req.event.id, req.user.id]
+            );
+
+        if (delRes.rows.length > 0) {
+          await client.query(
+            `INSERT INTO orca.activity_log (event_id, actor_id, actor_label, kind, detail)
+             VALUES ($1, $2, $3, 'status', $4)`,
+            [
+              req.event.id,
+              req.user.id,
+              req.user.name,
+              `Deleted ${delRes.rows.length} selected contact(s) by ${req.user.name}`,
+            ]
+          );
+        }
+
+        return {
+          deletedCount: delRes.rows.length,
+          hadSurely: delRes.rows.some((r) => r.contact_category === "SURELY_ACCEPTED"),
+        };
+      });
+
+      if (result.hadSurely) {
+        const { syncSureTabForEvent } = require("../services/aiWhatsappBot");
+        syncSureTabForEvent({ eventId: req.event.id }).catch((err) => {
+          console.error("[ORCA] Sure tab sync after bulk delete failed:", err.message);
+        });
+      }
+
+      return res.status(200).json({ ok: true, deletedCount: result.deletedCount });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 module.exports = router;

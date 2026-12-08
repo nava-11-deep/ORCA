@@ -451,7 +451,7 @@ function S3(){
  var coordNote=S.role==="Coordinator"?'<div class="box how" style="margin-bottom:12px"><div><b>Coordinator note.</b> This list shows Advaith Reddy’s 50 contacts as the working example. The whole team’s 1,000 contacts are summarised on the Dashboard under Whole team.</div></div>':"";
  return "<h1>Contacts</h1>"+coordNote+how("Your contacts. Tick people to act on several at once. Use <b>Open</b> to see one person’s full history. Status changes here update the Dashboard and Inbox straight away.")+
  '<div class="row" style="justify-content:space-between"><div>'+tabs.map(function(t){return '<span class="chip '+(S.ctab===t[0]?"on":"")+'" onclick="S.ctab=\''+t[0]+'\';render()">'+t[0]+' <span class="c">'+t[1]+'</span></span>'}).join("")+'</div><button class="b" onclick="go(\'S4\')">Import contacts</button></div>'+
- (nSel?'<div class="box" style="margin-top:12px"><div class="row" style="justify-content:space-between"><b>'+nSel+' selected</b><div class="row" style="margin:0"><button class="p" onclick="S.addOpen=!S.addOpen;render()">Add to group</button><button class="b" onclick="excludeSel()">Exclude from campaigns</button><button class="b" onclick="exportSel()">Export</button><button class="b" onclick="S.sel={};render()">Clear</button></div></div>'+
+ (nSel?'<div class="box" style="margin-top:12px"><div class="row" style="justify-content:space-between"><b>'+nSel+' selected</b><div class="row" style="margin:0"><button class="p" onclick="S.addOpen=!S.addOpen;render()">Add to group</button><button class="b" onclick="excludeSel()">Exclude from campaigns</button><button class="b" onclick="exportSel()">Export</button><button class="d" onclick="deleteSel()">Delete</button><button class="b" onclick="S.sel={};render()">Clear</button></div></div>'+
  (S.addOpen?addPanel():'')+
  '<div class="small" style="margin-top:8px"><b>Add to group</b> puts the ticked people into a group you choose. <b>Exclude</b> keeps them in your list but removes them from every campaign until you include them again. <b>Export</b> downloads the ticked people as a spreadsheet file (CSV) for your records.</div></div>':"")+
  '<div class="box" style="padding:6px 0 0"><div class="tblwrap"><table><tr><th><input type="checkbox" onchange="selAll(this.checked)" '+(list.length&&list.every(function(r){return S.sel[r.id]})?"checked":"")+'></th><th>Name</th><th>Reach</th><th>Status</th><th>Groups</th><th></th></tr>'+
@@ -2152,7 +2152,7 @@ function S3(){
  return '<h1>Participants</h1>'+(S.cForm?contactForm():'')+
  '<div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><div>'+tabs.map(function(t){return '<span class="chip '+(S.ctab===t[0]?"on":"")+'" onclick="S.ctab=\''+t[0]+'\';render()">'+t[0]+' <span class="c">'+t[1]+'</span></span>'}).join("")+'</div><div class="row" style="margin:0"><button class="p" onclick="openCForm()">+ Add participant</button><button class="b" onclick="exportCategoryCsv()">Export CSV</button><button class="b" onclick="go(\'S4\')">Import Excel</button>'+(isC()?'<button class="b" onclick="go(\'S_ALLOC\')">Allocate evenly</button>':'')+'</div></div>'+
  '<div class="row" style="justify-content:space-between;margin-top:8px"><input placeholder="Search name, college, phone, email..." value="'+esc(S.cSearch||"")+'" oninput="S.cSearch=this.value;render()" style="max-width:340px;flex:1">'+ownerDrop+'</div>'+
- (nSel?'<div class="box" style="margin-top:12px"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><b>'+nSel+' selected'+(mineSel<nSel?' · '+mineSel+' are yours':'')+'</b><div class="row" style="margin:0;flex-wrap:wrap;gap:6px">'+allocBar+'<button class="p" onclick="S.addOpen=!S.addOpen;render()">Add to group</button><button class="b" onclick="excludeSel()">Exclude from campaigns</button><button class="b" onclick="exportSel()">Export</button><button class="b" onclick="S.sel={};render()">Clear</button></div></div>'+(S.addOpen?addPanel():'')+'</div>':'')+
+ (nSel?'<div class="box" style="margin-top:12px"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><b>'+nSel+' selected'+(mineSel<nSel?' · '+mineSel+' are yours':'')+'</b><div class="row" style="margin:0;flex-wrap:wrap;gap:6px">'+allocBar+'<button class="p" onclick="S.addOpen=!S.addOpen;render()">Add to group</button><button class="b" onclick="excludeSel()">Exclude from campaigns</button><button class="b" onclick="exportSel()">Export</button><button class="d" onclick="deleteSel()">Delete</button><button class="b" onclick="S.sel={};render()">Clear</button></div></div>'+(S.addOpen?addPanel():'')+'</div>':'')+
  '<div class="box" style="padding:6px 0 0"><div class="tblwrap"><table><tr><th><input type="checkbox" onchange="selAll(this.checked)"></th><th>Name</th><th>Reach</th><th>Response status</th><th>Groups</th><th>Assigned to</th><th></th></tr>'+
  (list.length?list.map(function(r){
    var inG=S.groups.filter(function(g){return !g.smart && ((S.members[g.key]||[]).indexOf(r.id)>=0 || (r.groups||[]).some(function(cg){return cg.id===g.id}))}).map(function(g){return g.name});
@@ -2438,6 +2438,20 @@ async function exportCategoryCsv(){
     toast("Exported "+(fileMap[curTab]||"CSV"));
   } catch(e) {
     toast("Error exporting CSV: "+e.message);
+  }
+}
+
+async function deleteSel(){
+  var ids=Object.keys(S.sel).filter(function(k){return S.sel[k]});
+  if(!ids.length){toast("Select at least one contact");return}
+  if(!confirm("Delete "+ids.length+" selected contact(s) permanently from the database? This cannot be undone.")) return;
+  try {
+    var res=await api("/contacts/bulk-delete",{method:"POST",body:JSON.stringify({contactIds:ids})});
+    S.sel={};
+    await refreshActiveEvent();
+    toast("Deleted "+(res.deletedCount||0)+" contact(s)");
+  } catch(e) {
+    toast("Error deleting contacts: "+e.message);
   }
 }
 
