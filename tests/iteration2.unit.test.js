@@ -9,6 +9,7 @@ const {
   mapCategoriesToContactCategory,
   buildSureTabTitle,
   isUncertainOrPlaceholderReply,
+  isStandaloneGreetingOrAck,
   verifyAnswerGrounding,
   buildAutoReplyText,
   CONTACT_CATEGORY_VALUES,
@@ -198,4 +199,73 @@ test("WhatsApp reply queue enforces 10-30s random delay from received_at without
   const src = fs.readFileSync(path.join(__dirname, "../src/routes/whatsapp.js"), "utf8");
   assert.match(src, /10000 \+ \(abs\(hashtext\(ra\.id::text\)\) % 20001\)/);
   assert.match(src, /ir\.received_at \+ \(\(10000 \+ \(abs\(hashtext\(ra\.id::text\)\) % 20001\)\) \* interval '1 millisecond'\) <= now\(\)/);
+});
+
+test("isStandaloneGreetingOrAck handles greetings/acknowledgements without bypassing mixed questions", () => {
+  for (const g of ["Hi", "Hello!", "Hey.", "Good morning", "Thank you", "Thanks!", "Okay", "ok"]) {
+    assert.equal(isStandaloneGreetingOrAck(g), true, `Expected standalone greeting/ack: ${g}`);
+    const reply = buildAutoReplyText({
+      categories: ["GREETINGS"],
+      classification: { auto_reply: "" },
+      incomingText: g,
+      eventAutoReply: true,
+    });
+    assert.ok(reply.length > 0, `Expected non-empty greeting reply for ${g}`);
+  }
+  assert.equal(isStandaloneGreetingOrAck("Hi, what is the registration fee?"), false);
+  assert.equal(isStandaloneGreetingOrAck("Thanks, where is the venue?"), false);
+});
+
+test("verifyAnswerGrounding supports FAQ paraphrases via allFaqEntries and fails closed on malformed/timeout", async () => {
+  const allFaqs = [
+    { question: "What is the registration fee?", answer: "Registration is free.", topic: "registration" },
+    { question: "When does registration close?", answer: "15 January.", topic: "deadline" },
+  ];
+
+  // Strong semantic paraphrase with 0 token-overlap hits -> verified via allFaqEntries + faqIndex
+  const paraphraseRes = await verifyAnswerGrounding({
+    question: "How much does entry cost?",
+    faqMatches: [],
+    allFaqEntries: allFaqs,
+    options: {
+      apiKey: "k",
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ status: "SUPPORTED", faqIndex: 1 }) }] } }],
+        }),
+      }),
+    },
+  });
+  assert.equal(paraphraseRes.supported, true);
+  assert.equal(paraphraseRes.matchedFaq.answer, "Registration is free.");
+
+  // Malformed response -> fail closed
+  const malformedRes = await verifyAnswerGrounding({
+    question: "How much does entry cost?",
+    faqMatches: [],
+    allFaqEntries: allFaqs,
+    options: {
+      apiKey: "k",
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: "not-json" }] } }] }),
+      }),
+    },
+  });
+  assert.equal(malformedRes.supported, false);
+
+  // Timeout / network error -> fail closed
+  const timeoutRes = await verifyAnswerGrounding({
+    question: "How much does entry cost?",
+    faqMatches: [],
+    allFaqEntries: allFaqs,
+    options: {
+      apiKey: "k",
+      fetchFn: async () => {
+        throw new Error("ETIMEDOUT");
+      },
+    },
+  });
+  assert.equal(timeoutRes.supported, false);
 });

@@ -565,16 +565,35 @@ function isUncertainOrPlaceholderReply(text) {
   );
 }
 
+function isStandaloneGreetingOrAck(messageText) {
+  const cleaned = String(messageText || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[!.,?]+$/g, "")
+    .trim();
+  if (!cleaned) return false;
+  return /^(hi|hello|hey|good\s+morning|good\s+afternoon|good\s+evening|thank\s+you|thanks|okay|ok)$/.test(
+    cleaned
+  );
+}
+
 /**
  * Verifies whether retrieved FAQ/rulebook sources actually support answering `question`.
  * Fails closed to UNSUPPORTED on any ambiguity, partial/contradictory evidence, or API error.
  */
-async function verifyAnswerGrounding({ question, faqMatches = [], rulebookContent = "", options = {} }) {
+async function verifyAnswerGrounding({
+  question,
+  faqMatches = [],
+  allFaqEntries = [],
+  rulebookContent = "",
+  options = {},
+}) {
   const q = String(question || "").trim();
   const hasFaq = faqMatches.length > 0 && faqMatches[0].score >= 0.42;
+  const candidateFaqs = hasFaq ? faqMatches.slice(0, 3) : (allFaqEntries || []).slice(0, 15);
   const rb = String(rulebookContent || "").trim();
 
-  if (!q || (!hasFaq && !rb)) {
+  if (!q || (candidateFaqs.length === 0 && !rb)) {
     return { status: "UNSUPPORTED", supported: false, reason: "no_candidate_sources" };
   }
 
@@ -583,13 +602,18 @@ async function verifyAnswerGrounding({ question, faqMatches = [], rulebookConten
   if (!apiKey || !fetchFn) {
     // Deterministic fallback when Gemini is unavailable: require strong direct FAQ match (>= 0.65)
     if (faqMatches.length > 0 && faqMatches[0].score >= 0.65) {
-      return { status: "SUPPORTED", supported: true, reason: "deterministic_high_faq_match" };
+      return {
+        status: "SUPPORTED",
+        supported: true,
+        matchedFaq: faqMatches[0],
+        reason: "deterministic_high_faq_match",
+      };
     }
     return { status: "UNSUPPORTED", supported: false, reason: "no_gemini_and_low_faq_score" };
   }
 
   const sourcesText = [
-    ...faqMatches.slice(0, 3).map((m, i) => `FAQ ${i + 1}: Q: ${m.question}\nA: ${m.answer}`),
+    ...candidateFaqs.map((m, i) => `FAQ ${i + 1}: Q: ${m.question}\nA: ${m.answer}`),
     rb ? `RULEBOOK EXCERPT:\n${rb.slice(0, 2500)}` : "",
   ]
     .filter(Boolean)
@@ -597,13 +621,13 @@ async function verifyAnswerGrounding({ question, faqMatches = [], rulebookConten
 
   const prompt = [
     "You are a strict factual verification gate.",
-    "Determine whether the APPROVED SOURCES explicitly and completely answer the USER QUESTION.",
+    "Determine whether any APPROVED SOURCE explicitly and completely answers the USER QUESTION (even if phrased differently).",
     "Classify into exactly one status:",
-    "- SUPPORTED: The sources explicitly and completely answer the question (including specific dates, amounts, or conditions).",
+    "- SUPPORTED: An approved source explicitly and completely answers the question (including specific dates, amounts, or conditions).",
     "- PARTIALLY_SUPPORTED: The sources only answer part of the question or omit requested specifics.",
     "- CONTRADICTED: The sources contradict the premise/assumption of the question.",
     "- UNSUPPORTED: The sources do not contain the requested information.",
-    'Return ONLY JSON: {"status":"SUPPORTED"|"PARTIALLY_SUPPORTED"|"CONTRADICTED"|"UNSUPPORTED"}',
+    'Return ONLY JSON: {"status":"SUPPORTED"|"PARTIALLY_SUPPORTED"|"CONTRADICTED"|"UNSUPPORTED","faqIndex":<1-based FAQ number or null>}',
     "",
     "APPROVED SOURCES:",
     sourcesText,
@@ -634,7 +658,6 @@ async function verifyAnswerGrounding({ question, faqMatches = [], rulebookConten
     }
     const parsed = JSON.parse(jsonMatch[0]);
     if (!parsed.status && Array.isArray(parsed.categories)) {
-      // Test mock only stubbed classifyTranscript; fall back to deterministic source check
       if (hasFaq || rb) {
         return { status: "SUPPORTED", supported: true, reason: "test_mock_fallback" };
       }
@@ -642,7 +665,9 @@ async function verifyAnswerGrounding({ question, faqMatches = [], rulebookConten
     }
     const st = String(parsed.status || "").toUpperCase();
     if (st === "SUPPORTED") {
-      return { status: "SUPPORTED", supported: true, reason: "verified_supported" };
+      const idx = Number(parsed.faqIndex);
+      const matchedFaq = Number.isInteger(idx) && idx >= 1 && idx <= candidateFaqs.length ? candidateFaqs[idx - 1] : null;
+      return { status: "SUPPORTED", supported: true, matchedFaq, reason: "verified_supported" };
     }
     return { status: st || "UNSUPPORTED", supported: false, reason: `verified_${st.toLowerCase() || "unsupported"}` };
   } catch (err) {
@@ -968,14 +993,22 @@ async function recordIncomingAndClassify({
   const replyId = insertReplyRes.rows[0].id;
 
   const isStop = /^(stop|unsubscribe)$/i.test(cleanBody);
-  const keywordRulebook = !isStop && isRulebookRequest(cleanBody);
+  const isStandaloneGreet = !isStop && isStandaloneGreetingOrAck(cleanBody);
+  const keywordRulebook = !isStop && !isStandaloneGreet && isRulebookRequest(cleanBody);
   const faqEntries = extractGroundedFaqEntries(faqRes.rows, eventRow.rulebook_content || "");
-  const faqMatches = !isStop ? findBestFaqMatches(cleanBody, faqEntries) : [];
+  const faqMatches = !isStop && !isStandaloneGreet ? findBestFaqMatches(cleanBody, faqEntries) : [];
   let classification;
   if (isStop) {
     classification = {
       categories: ["NOT_INTERESTED"],
       confidence: 1,
+      auto_reply: "",
+      attachment: "",
+    };
+  } else if (isStandaloneGreet) {
+    classification = {
+      categories: ["GREETINGS"],
+      confidence: 0.95,
       auto_reply: "",
       attachment: "",
     };
@@ -1122,6 +1155,7 @@ async function recordIncomingAndClassify({
     const verification = await verifyAnswerGrounding({
       question: cleanBody,
       faqMatches,
+      allFaqEntries: faqEntries,
       rulebookContent: eventRow.rulebook_content || "",
       options: skipGemini ? {} : geminiOptions,
     });
@@ -1132,6 +1166,8 @@ async function recordIncomingAndClassify({
       if (!categories.includes("HUMAN_REVIEW")) {
         categories.push("HUMAN_REVIEW");
       }
+    } else if (verification.matchedFaq) {
+      classification.auto_reply = verification.matchedFaq.answer;
     } else if (faqMatches.length > 0 && faqMatches[0].score >= 0.42 && !String(classification.auto_reply || "").trim()) {
       classification.auto_reply = buildGroundedFaqReply(faqMatches);
     }
@@ -2011,6 +2047,7 @@ module.exports = {
   hasAdditionalQuestion,
   buildRulebookCaption,
   isUncertainOrPlaceholderReply,
+  isStandaloneGreetingOrAck,
   verifyAnswerGrounding,
   loadEventPromptConfig,
   extractGroundedFaqEntries,
